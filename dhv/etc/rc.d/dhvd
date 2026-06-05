@@ -1,0 +1,88 @@
+#!/bin/sh
+#
+# PROVIDE: dhvd
+# REQUIRE: NETWORKING LOGIN
+# KEYWORD: shutdown
+#
+# Add the following to /etc/rc.conf to enable dhvd:
+#
+#   dhvd_enable="YES"
+#   dhvd_config="/path/to/.dhv.toml"   # required
+#   dhvd_user="root"                    # default: root (needs kldload/kldunload)
+#   dhvd_log="/var/log/dhvd.log"        # default: /var/log/dhvd.log
+#   dhvd_flags=""                       # extra flags passed to dhvd
+#
+
+. /etc/rc.subr
+
+name="dhvd"
+rcvar="dhvd_enable"
+
+load_rc_config "${name}"
+
+: "${dhvd_enable:=NO}"
+: "${dhvd_user:=root}"
+: "${dhvd_log:=/var/log/dhvd.log}"
+: "${dhvd_flags:=}"
+
+# dhvd binary — override if installed elsewhere.
+: "${dhvd_binary:=/usr/local/bin/dhvd}"
+
+# config file is mandatory.
+if [ -z "${dhvd_config}" ]; then
+    dhvd_config="/etc/dhvd.toml"
+fi
+
+command="${dhvd_binary}"
+command_args="--config ${dhvd_config} ${dhvd_flags}"
+
+# Run as a daemon; redirect stdout+stderr to the log file.
+command_interpreter="/bin/sh"
+start_precmd="dhvd_prestart"
+start_cmd="dhvd_start"
+stop_cmd="dhvd_stop"
+status_cmd="dhvd_status"
+
+pidfile="/var/run/${name}.pid"
+
+dhvd_prestart()
+{
+    if [ ! -f "${dhvd_config}" ]; then
+        err 1 "config file not found: ${dhvd_config}"
+    fi
+    touch "${dhvd_log}"
+}
+
+dhvd_start()
+{
+    echo "Starting ${name}."
+    /usr/sbin/daemon \
+        -p "${pidfile}" \
+        -u "${dhvd_user}" \
+        -o "${dhvd_log}" \
+        -r \
+        ${command} ${command_args}
+}
+
+dhvd_stop()
+{
+    if [ ! -f "${pidfile}" ]; then
+        echo "${name} is not running."
+        return 0
+    fi
+    echo "Stopping ${name}."
+    kill "$(cat "${pidfile}")" 2>/dev/null
+    rm -f "${pidfile}"
+}
+
+dhvd_status()
+{
+    if [ -f "${pidfile}" ] && kill -0 "$(cat "${pidfile}")" 2>/dev/null; then
+        echo "${name} is running as pid $(cat "${pidfile}")."
+    else
+        echo "${name} is not running."
+        return 1
+    fi
+}
+
+run_rc_command "$1"
