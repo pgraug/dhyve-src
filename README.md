@@ -7,7 +7,14 @@ Motivated by the difficulty of reproducing rare, timing-dependent bugs in distri
 Together with Director, our snapshot/branch/mutation harness for state-space ex-
 ploration, dhyve provides an open foundation for Deterministic Simulation Testing, lowering the barrier to entry for systematic bug discovery in concurrent and distributed software.
 
-Created by Peter Graugaard (@pgraug) and Nicholas Kristiansen (@nickzltk) for our DTU bachelor's project.
+Created by Peter Graugaard (@pgraug) and Nicholas Kristiansen (@nickzltk) for our bachelor's project at the Technical University of Denmark (DTU).
+
+## Structure
+
+The monorepo is organized into three parts:
+- `dhyve/`: the modified bhyve hypervisor with deterministic execution features.
+- `guest/`: the Alpine Linux guest image build scripts, kernel patches, and test layers.
+- `dhv/`: the dhv CLI and `dhvd` daemon for building, testing, and inspecting deterministic test runs.
 
 ## Acknowledgements
 
