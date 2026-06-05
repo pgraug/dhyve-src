@@ -296,6 +296,19 @@ int	vm_restore_time(struct vmctx *ctx);
 int	vm_get_device_fd(struct vmctx *ctx);
 const cap_ioctl_t *vm_get_ioctls(size_t *len);
 
+/*
+ * dhyve: Kernel log (klog) ring buffer interface.
+ */
+int	vm_klog_enable(struct vmctx *ctx);
+int	vm_klog_disable(struct vmctx *ctx);
+int	vm_klog_read(struct vmctx *ctx, void *buf, uint32_t max_entries,
+	    uint32_t *num_entries, uint32_t *overflow, uint32_t *watermark);
+int	vm_klog_query(struct vmctx *ctx, uint32_t *result);
+
+/* dhyve: Deterministic branch-count fence. */
+int	vm_det_fence_arm(struct vcpu *vcpu, uint64_t target);
+int	vm_det_fence_disarm(struct vcpu *vcpu);
+
 __END_DECLS
 
 #endif	/* _VMMAPI_H_ */

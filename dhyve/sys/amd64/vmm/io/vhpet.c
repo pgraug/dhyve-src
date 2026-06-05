@@ -48,6 +48,7 @@
 #include "vatpic.h"
 #include "vioapic.h"
 #include "vhpet.h"
+#include "dhyve_klog.h"
 
 static MALLOC_DEFINE(M_VHPET, "vhpet", "bhyve virtual hpet");
 
@@ -64,6 +65,8 @@ static MALLOC_DEFINE(M_VHPET, "vhpet", "bhyve virtual hpet");
  */
 #define	VHPET_NUM_TIMERS	8
 CTASSERT(VHPET_NUM_TIMERS >= 3 && VHPET_NUM_TIMERS <= 32);
+
+#define	VHPET_DET_TSC_FREQ	2000000000ULL
 
 struct vhpet_callout_arg {
 	struct vhpet *vhpet;
@@ -88,7 +91,14 @@ struct vhpet {
 		struct callout	callout;
 		sbintime_t	callout_sbt;	/* time when counter==compval */
 		struct vhpet_callout_arg arg;
+
+		uint64_t	det_timer_target;  /* fire at this canonical vTSC */
+		uint64_t	det_timer_period;  /* period in vTSC ticks (0=one-shot) */
 	} timer[VHPET_NUM_TIMERS];
+
+	bool		det_timer_enabled;
+	uint64_t	det_vtsc;
+	uint64_t	det_countbase_tsc;
 };
 
 #define	VHPET_LOCK(vhp)		mtx_lock(&((vhp)->mtx))
@@ -152,13 +162,35 @@ vhpet_counter(struct vhpet *vhpet, sbintime_t *nowptr)
 
 	val = vhpet->countbase;
 	if (vhpet_counter_enabled(vhpet)) {
-		now = sbinuptime();
-		delta = now - vhpet->countbase_sbt;
-		KASSERT(delta >= 0, ("vhpet_counter: uptime went backwards: "
-		    "%#lx to %#lx", vhpet->countbase_sbt, now));
-		val += delta / vhpet->freq_sbt;
-		if (nowptr != NULL)
-			*nowptr = now;
+		if (vhpet->det_timer_enabled) {
+			uint64_t elapsed_tsc;
+
+			if (vhpet->det_vtsc >= vhpet->det_countbase_tsc)
+				elapsed_tsc = vhpet->det_vtsc - vhpet->det_countbase_tsc;
+			else
+				elapsed_tsc = 0;
+
+			val += (uint32_t)(elapsed_tsc * HPET_FREQ /
+			    VHPET_DET_TSC_FREQ);
+
+			/*
+			 * In deterministic mode we skip callouts, so
+			 * nowptr should never be non-NULL from a code
+			 * path that also arms a callout. Pass back a
+			 * dummy value so callers don't need changes.
+			 */
+			if (nowptr != NULL)
+				*nowptr = sbinuptime();
+		} else {
+			now = sbinuptime();
+			delta = now - vhpet->countbase_sbt;
+			KASSERT(delta >= 0,
+			    ("vhpet_counter: uptime went backwards: "
+			    "%#lx to %#lx", vhpet->countbase_sbt, now));
+			val += delta / vhpet->freq_sbt;
+			if (nowptr != NULL)
+				*nowptr = now;
+		}
 	} else {
 		/*
 		 * The sbinuptime corresponding to the 'countbase' is
@@ -304,6 +336,7 @@ vhpet_handler(void *a)
 		panic("vhpet(%p) callout with counter disabled", vhpet);
 
 	counter = vhpet_counter(vhpet, &now);
+	DHYVE_KLOG_HPET_FIRE(vhpet->vm, -1, 0, 0, n, counter);
 	vhpet_start_timer(vhpet, n, counter, now);
 	vhpet_timer_interrupt(vhpet, n);
 done:
@@ -333,7 +366,8 @@ vhpet_stop_timer(struct vhpet *vhpet, int n, sbintime_t now)
 }
 
 static void
-vhpet_start_timer(struct vhpet *vhpet, int n, uint32_t counter, sbintime_t now)
+vhpet_start_timer(struct vhpet *vhpet, int n, uint32_t counter,
+    sbintime_t now)
 {
 	sbintime_t delta, precision;
 
@@ -348,9 +382,39 @@ vhpet_start_timer(struct vhpet *vhpet, int n, uint32_t counter, sbintime_t now)
 		 */
 	}
 
+	if (vhpet->det_timer_enabled) {
+		uint32_t compval_delta;
+		uint64_t period_tsc;
+
+		compval_delta = vhpet->timer[n].compval - counter;
+		period_tsc = (uint64_t)compval_delta * VHPET_DET_TSC_FREQ /
+		    HPET_FREQ;
+
+		/*
+		 * For periodic timers also record the period so we
+		 * can re-arm automatically in vhpet_det_timer_check().
+		 */
+		if (vhpet->timer[n].comprate != 0) {
+			vhpet->timer[n].det_timer_period =
+			    (uint64_t)vhpet->timer[n].comprate *
+			    VHPET_DET_TSC_FREQ / HPET_FREQ;
+		} else {
+			vhpet->timer[n].det_timer_period = 0;
+		}
+
+		vhpet->timer[n].det_timer_target =
+		    vhpet->det_vtsc + period_tsc;
+
+		DHYVE_KLOG_HPET_ARM(vhpet->vm, -1, 0, n,
+		    vhpet->timer[n].compval);
+		return;
+	}
+
 	delta = (vhpet->timer[n].compval - counter) * vhpet->freq_sbt;
 	precision = delta >> tc_precexp;
 	vhpet->timer[n].callout_sbt = now + delta;
+	DHYVE_KLOG_HPET_ARM(vhpet->vm, -1, 0, n,
+	    vhpet->timer[n].compval);
 	callout_reset_sbt(&vhpet->timer[n].callout, vhpet->timer[n].callout_sbt,
 	    precision, vhpet_handler, &vhpet->timer[n].arg, C_ABSOLUTE);
 }
@@ -361,6 +425,8 @@ vhpet_start_counting(struct vhpet *vhpet)
 	int i;
 
 	vhpet->countbase_sbt = sbinuptime();
+	if (vhpet->det_timer_enabled)
+		vhpet->det_countbase_tsc = vhpet->det_vtsc;
 	for (i = 0; i < VHPET_NUM_TIMERS; i++) {
 		/*
 		 * Restart the timers based on the value of the main counter
@@ -377,8 +443,112 @@ vhpet_stop_counting(struct vhpet *vhpet, uint32_t counter, sbintime_t now)
 	int i;
 
 	vhpet->countbase = counter;
-	for (i = 0; i < VHPET_NUM_TIMERS; i++)
-		vhpet_stop_timer(vhpet, i, now);
+	for (i = 0; i < VHPET_NUM_TIMERS; i++) {
+		if (vhpet->det_timer_enabled) {
+			/* Disarm the deterministic timer target. */
+			vhpet->timer[i].det_timer_target = 0;
+			vhpet->timer[i].det_timer_period = 0;
+		} else {
+			vhpet_stop_timer(vhpet, i, now);
+		}
+	}
+}
+
+void
+vhpet_set_det_timer(struct vhpet *vhpet, bool enable)
+{
+	int i;
+
+	VHPET_LOCK(vhpet);
+	vhpet->det_timer_enabled = enable;
+	vhpet->det_vtsc = 0;
+	vhpet->det_countbase_tsc = 0;
+	for (i = 0; i < VHPET_NUM_TIMERS; i++) {
+		vhpet->timer[i].det_timer_target = 0;
+		vhpet->timer[i].det_timer_period = 0;
+	}
+	VHPET_UNLOCK(vhpet);
+}
+
+bool
+vhpet_det_timer_check(struct vhpet *vhpet, uint64_t branch_count,
+	uint64_t vtsc)
+{
+	bool fired;
+	int n;
+
+	fired = false;
+	vhpet->det_vtsc = vtsc;
+
+	if (!vhpet->det_timer_enabled)
+		return (false);
+
+	for (n = 0; n < VHPET_NUM_TIMERS; n++) {
+		if (vhpet->timer[n].det_timer_target == 0)
+			continue;
+		if (vtsc < vhpet->timer[n].det_timer_target)
+			continue;
+
+		VHPET_LOCK(vhpet);
+		DHYVE_KLOG_HPET_FIRE(vhpet->vm, -1,
+		    branch_count, vtsc, n,
+		    vhpet_counter(vhpet, NULL));
+
+		if (vhpet->timer[n].det_timer_period != 0) {
+			while (vhpet->timer[n].det_timer_target <=
+			    vtsc) {
+				vhpet->timer[n].det_timer_target +=
+				    vhpet->timer[n].det_timer_period;
+			}
+		} else {
+			vhpet->timer[n].det_timer_target = 0;
+		}
+
+		vhpet_timer_interrupt(vhpet, n);
+		VHPET_UNLOCK(vhpet);
+		fired = true;
+	}
+
+	return (fired);
+}
+
+uint64_t
+vhpet_det_timer_target(struct vhpet *vhpet)
+{
+	uint64_t earliest;
+	int n;
+
+	if (!vhpet->det_timer_enabled)
+		return (0);
+
+	earliest = 0;
+	for (n = 0; n < VHPET_NUM_TIMERS; n++) {
+		if (vhpet->timer[n].det_timer_target == 0)
+			continue;
+		if (earliest == 0 ||
+		    vhpet->timer[n].det_timer_target < earliest)
+			earliest = vhpet->timer[n].det_timer_target;
+	}
+	return (earliest);
+}
+
+void
+vhpet_det_timer_state(struct vhpet *vhpet, uint64_t *vtsc,
+    uint64_t *countbase_tsc, uint64_t *config, uint64_t *isr,
+    uint64_t *timer_targets, uint64_t *timer_periods, int ntimers)
+{
+	int n;
+
+	VHPET_LOCK(vhpet);
+	*vtsc = vhpet->det_vtsc;
+	*countbase_tsc = vhpet->det_countbase_tsc;
+	*config = vhpet->config;
+	*isr = vhpet->isr;
+	for (n = 0; n < ntimers && n < VHPET_NUM_TIMERS; n++) {
+		timer_targets[n] = vhpet->timer[n].det_timer_target;
+		timer_periods[n] = vhpet->timer[n].det_timer_period;
+	}
+	VHPET_UNLOCK(vhpet);
 }
 
 static __inline void
@@ -480,6 +650,8 @@ vhpet_mmio_write(struct vcpu *vcpu, uint64_t gpa, uint64_t val, int size,
 	offset = gpa - VHPET_BASE;
 
 	VHPET_LOCK(vhpet);
+
+	DHYVE_KLOG_HPET_REG_W(vhpet->vm, -1, 0, offset, val);
 
 	/* Accesses to the HPET should be 4 or 8 bytes wide */
 	switch (size) {
@@ -694,6 +866,7 @@ done:
 		if (offset & 0x4)
 			data >>= 32;
 	}
+	DHYVE_KLOG_HPET_REG_R(vhpet->vm, -1, 0, offset, data);
 	*rval = data;
 	return (0);
 }
@@ -768,6 +941,8 @@ vhpet_snapshot(struct vhpet *vhpet, struct vm_snapshot_meta *meta)
 	int i, ret;
 	uint32_t countbase;
 
+	ret = 0;
+
 	SNAPSHOT_VAR_OR_LEAVE(vhpet->freq_sbt, meta, ret, done);
 	SNAPSHOT_VAR_OR_LEAVE(vhpet->config, meta, ret, done);
 	SNAPSHOT_VAR_OR_LEAVE(vhpet->isr, meta, ret, done);
@@ -782,6 +957,9 @@ vhpet_snapshot(struct vhpet *vhpet, struct vm_snapshot_meta *meta)
 	SNAPSHOT_VAR_OR_LEAVE(countbase, meta, ret, done);
 	if (meta->op == VM_SNAPSHOT_RESTORE)
 		vhpet->countbase = countbase;
+	SNAPSHOT_VAR_OR_LEAVE(vhpet->det_timer_enabled, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vhpet->det_vtsc, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vhpet->det_countbase_tsc, meta, ret, done);
 
 	for (i = 0; i < nitems(vhpet->timer); i++) {
 		SNAPSHOT_VAR_OR_LEAVE(vhpet->timer[i].cap_config,
@@ -791,6 +969,10 @@ vhpet_snapshot(struct vhpet *vhpet, struct vm_snapshot_meta *meta)
 		SNAPSHOT_VAR_OR_LEAVE(vhpet->timer[i].comprate, meta, ret, done);
 		SNAPSHOT_VAR_OR_LEAVE(vhpet->timer[i].callout_sbt,
 				      meta, ret, done);
+		SNAPSHOT_VAR_OR_LEAVE(vhpet->timer[i].det_timer_target, meta,
+		    ret, done);
+		SNAPSHOT_VAR_OR_LEAVE(vhpet->timer[i].det_timer_period, meta,
+		    ret, done);
 	}
 
 done:
@@ -806,3 +988,9 @@ vhpet_restore_time(struct vhpet *vhpet)
 	return (0);
 }
 #endif
+void
+vhpet_update_det_tsc(struct vhpet *vhpet, uint64_t vtsc)
+{
+
+	vhpet->det_vtsc = vtsc;
+}

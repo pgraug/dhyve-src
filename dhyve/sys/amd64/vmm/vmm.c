@@ -90,6 +90,8 @@
 #include "io/ppt.h"
 #include "io/iommu.h"
 
+#include "dhyve_klog.h"
+
 struct vlapic;
 
 /*
@@ -123,6 +125,7 @@ struct vcpu {
 	cpuset_t	exitinfo_cpuset; /* (x) storage for vmexit handlers */
 	uint64_t	nextrip;	/* (x) next instruction to execute */
 	uint64_t	tsc_offset;	/* (o) TSC offsetting */
+	bool		det_tsc;	/* (i) deterministic TSC exits enabled */
 };
 
 #define	vcpu_lock_init(v)	mtx_init(&((v)->mtx), "vcpu lock", 0, MTX_SPIN)
@@ -173,6 +176,11 @@ struct vm {
 	uint16_t	threads;		/* (o) num of threads/core */
 	uint16_t	maxcpus;		/* (o) max pluggable cpus */
 	struct sx	vcpus_init_lock;	/* (o) */
+
+	/*
+	 * dhyve: Kernel log ring buffer for deterministic event logging.
+	 */
+	struct dhyve_klog *klog;		/* (i) kernel log buffer */
 };
 
 #define	VMM_CTR0(vcpu, format)						\
@@ -615,6 +623,8 @@ vm_create(const char *name, struct vm **retvm)
 	vm->threads = threads_per_core;	/* XXX backwards compatibility */
 	vm->maxcpus = vm_maxcpu;
 
+	vm->klog = dhyve_klog_create(0);
+
 	vm_init(vm, true);
 
 	*retvm = vm;
@@ -687,6 +697,9 @@ vm_cleanup(struct vm *vm, bool destroy)
 
 		vmmops_vmspace_free(vm->vmspace);
 		vm->vmspace = NULL;
+
+		dhyve_klog_destroy(vm->klog);
+		vm->klog = NULL;
 
 		free(vm->vcpu, M_VM);
 		sx_destroy(&vm->vcpus_init_lock);
@@ -1551,6 +1564,7 @@ vm_run(struct vcpu *vcpu)
 	struct vm_exit *vme;
 	bool retu, intr_disabled;
 	pmap_t pmap;
+	int ftype, rv;
 
 	vcpuid = vcpu->vcpuid;
 
@@ -1579,7 +1593,25 @@ restart:
 	restore_guest_fpustate(vcpu);
 
 	vcpu_require_state(vcpu, VCPU_RUNNING);
+restart_fast:
 	error = vmmops_run(vcpu->cookie, vcpu->nextrip, pmap, &evinfo);
+
+	/*
+	 * dhyve: Fast restart for EPT faults resolvable without sleeping.
+	 */
+	if (error == 0 &&
+	    vme->exitcode == VM_EXITCODE_PAGING) {
+		ftype = vme->u.paging.fault_type;
+		if (ftype == VM_PROT_READ || ftype == VM_PROT_WRITE) {
+			rv = pmap_emulate_accessed_dirty(pmap,
+			    vme->u.paging.gpa, ftype);
+			if (rv == 0) {
+				vcpu->nextrip = vme->rip;
+				goto restart_fast;
+			}
+		}
+	}
+
 	vcpu_require_state(vcpu, VCPU_FROZEN);
 
 	save_guest_fpustate(vcpu);
@@ -1639,6 +1671,9 @@ restart:
 	if (error == 0 && vme->exitcode == VM_EXITCODE_IPI)
 		error = vm_handle_ipi(vcpu, vme, &retu);
 
+	if (error == 0 && retu == false)
+		if (vme->exitcode == VM_EXITCODE_REQIDLE)
+			vcpu->nextrip = vme->rip;
 	if (error == 0 && retu == false)
 		goto restart;
 
@@ -1914,6 +1949,8 @@ vm_inject_exception(struct vcpu *vcpu, int vector, int errcode_valid,
 	vcpu->exc_vector = vector;
 	vcpu->exc_errcode = errcode;
 	vcpu->exc_errcode_valid = errcode_valid;
+	DHYVE_KLOG_EXCEPTION_INJECT(vcpu->vm, vcpu->vcpuid, 0, vector,
+	    errcode_valid ? errcode : 0);
 	VMM_CTR1(vcpu, "Exception %d pending", vector);
 	return (0);
 }
@@ -1951,6 +1988,7 @@ vm_inject_nmi(struct vcpu *vcpu)
 {
 
 	vcpu->nmi_pending = 1;
+	DHYVE_KLOG_NMI_INJECT(vcpu->vm, vcpu->vcpuid, 0);
 	vcpu_notify_event(vcpu, false);
 	return (0);
 }
@@ -1978,6 +2016,7 @@ vm_inject_extint(struct vcpu *vcpu)
 {
 
 	vcpu->extint_pending = 1;
+	DHYVE_KLOG_EXTINT_INJECT(vcpu->vm, vcpu->vcpuid, 0);
 	vcpu_notify_event(vcpu, false);
 	return (0);
 }
@@ -2026,6 +2065,12 @@ int
 vcpu_vcpuid(struct vcpu *vcpu)
 {
 	return (vcpu->vcpuid);
+}
+
+void *
+vcpu_getcookie(struct vcpu *vcpu)
+{
+	return (vcpu->cookie);
 }
 
 struct vcpu *
@@ -2308,6 +2353,12 @@ vm_vmspace(struct vm *vm)
 	return (vm->vmspace);
 }
 
+struct dhyve_klog *
+vm_get_klog(struct vm *vm)
+{
+	return (vm->klog);
+}
+
 struct vm_mem *
 vm_mem(struct vm *vm)
 {
@@ -2545,6 +2596,8 @@ vm_snapshot_vcpus(struct vm *vm, struct vm_snapshot_meta *meta)
 	struct vcpu *vcpu;
 	uint16_t i, maxcpus;
 
+	ret = 0;
+
 	now = rdtsc();
 	maxcpus = vm_get_maxcpus(vm);
 	for (i = 0; i < maxcpus; i++) {
@@ -2562,12 +2615,15 @@ vm_snapshot_vcpus(struct vm *vm, struct vm_snapshot_meta *meta)
 		SNAPSHOT_VAR_OR_LEAVE(vcpu->nextrip, meta, ret, done);
 
 		/*
-		 * Save the absolute TSC value by adding now to tsc_offset.
-		 *
-		 * It will be turned turned back into an actual offset when the
-		 * TSC restore function is called
+		 * Non-deterministic guests need an absolute TSC value so restore
+		 * can recompute the host-relative offset.  Deterministic guests
+		 * derive TSC from branch count, so do not leak host rdtsc() into
+		 * the snapshot.
 		 */
-		tsc = now + vcpu->tsc_offset;
+		if (vcpu->det_tsc)
+			tsc = vcpu->tsc_offset;
+		else
+			tsc = now + vcpu->tsc_offset;
 		SNAPSHOT_VAR_OR_LEAVE(tsc, meta, ret, done);
 		if (meta->op == VM_SNAPSHOT_RESTORE)
 			vcpu->tsc_offset = tsc;
@@ -2581,6 +2637,8 @@ static int
 vm_snapshot_vm(struct vm *vm, struct vm_snapshot_meta *meta)
 {
 	int ret;
+
+	ret = 0;
 
 	ret = vm_snapshot_vcpus(vm, meta);
 	if (ret != 0)
@@ -2668,6 +2726,12 @@ vm_set_tsc_offset(struct vcpu *vcpu, uint64_t offset)
 	vcpu->tsc_offset = offset;
 }
 
+void
+vm_set_det_tsc(struct vcpu *vcpu, bool enabled)
+{
+	vcpu->det_tsc = enabled;
+}
+
 int
 vm_restore_time(struct vm *vm)
 {
@@ -2682,14 +2746,22 @@ vm_restore_time(struct vm *vm)
 	if (error)
 		return (error);
 
+	error = vatpit_restore_time(vm_atpit(vm));
+	if (error)
+		return (error);
+
 	maxcpus = vm_get_maxcpus(vm);
 	for (i = 0; i < maxcpus; i++) {
 		vcpu = vm->vcpu[i];
 		if (vcpu == NULL)
 			continue;
 
-		error = vmmops_restore_tsc(vcpu->cookie,
-		    vcpu->tsc_offset - now);
+		if (vcpu->det_tsc)
+			error = vmmops_restore_tsc(vcpu->cookie,
+			    vcpu->tsc_offset);
+		else
+			error = vmmops_restore_tsc(vcpu->cookie,
+			    vcpu->tsc_offset - now);
 		if (error)
 			return (error);
 	}

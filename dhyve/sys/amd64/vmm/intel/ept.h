@@ -30,6 +30,7 @@
 #define	_EPT_H_
 
 struct vmx;
+struct vmspace;
 
 int	ept_init(int ipinum);
 void	ept_invalidate_mappings(u_long eptp);

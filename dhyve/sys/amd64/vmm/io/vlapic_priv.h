@@ -178,6 +178,17 @@ struct vlapic {
 	uint32_t	lvt_last[VLAPIC_MAXLVT_INDEX + 1];
 
 	bool		ipi_exit;
+
+	/*
+	 * dhyve: Deterministic LAPIC timer.
+	 */
+	bool		det_timer_enabled;
+	uint64_t	det_vtsc;		/* current canonical vTSC */
+	uint64_t	det_timer_base_tsc;	/* canonical vTSC when armed */
+	uint64_t	det_timer_target;	/* fire at this canonical vTSC */
+	uint64_t	det_timer_period_ticks;	/* timer ticks between fires */
+	uint64_t	det_timer_target_ticks;	/* elapsed timer ticks at next fire */
+	uint64_t	det_timer_divisor;	/* LAPIC divisor when armed */
 };
 
 void vlapic_init(struct vlapic *vlapic);

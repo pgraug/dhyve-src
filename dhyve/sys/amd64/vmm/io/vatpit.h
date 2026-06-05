@@ -34,6 +34,8 @@
 
 #define	NMISC_PORT	0x61
 
+struct vatpit;
+struct vm;
 struct vm_snapshot_meta;
 
 struct vatpit *vatpit_init(struct vm *vm);
@@ -42,8 +44,20 @@ void vatpit_cleanup(struct vatpit *vatpit);
 int vatpit_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *eax);
 int vatpit_nmisc_handler(struct vm *vm, bool in, int port, int bytes,
     uint32_t *eax);
+
+/* dhyve: Deterministic PIT timer */
+void vatpit_set_det_timer(struct vatpit *vatpit, bool enable);
+bool vatpit_det_timer_check(struct vatpit *vatpit, uint64_t branch_count,
+	uint64_t vtsc);
+void vatpit_update_det_tsc(struct vatpit *vatpit, uint64_t vtsc);
+uint64_t vatpit_det_timer_target(struct vatpit *vatpit);
+void vatpit_det_timer_state(struct vatpit *vatpit, uint64_t *vtsc,
+	uint64_t *target, uint64_t *period_ticks, uint64_t *target_ticks,
+	int *mode, uint16_t *initial, bool *enabled);
+
 #ifdef BHYVE_SNAPSHOT
 int vatpit_snapshot(struct vatpit *vatpit, struct vm_snapshot_meta *meta);
+int vatpit_restore_time(struct vatpit *vatpit);
 #endif
 
 #endif	/* _VATPIT_H_ */

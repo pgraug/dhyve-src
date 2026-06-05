@@ -39,6 +39,9 @@ void vpmtmr_cleanup(struct vpmtmr *pmtmr);
 
 int vpmtmr_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *val);
 
+void vpmtmr_set_det_timer(struct vpmtmr *vpmtmr, bool enable);
+void vpmtmr_update_det_tsc(struct vpmtmr *vpmtmr, uint64_t vtsc);
+
 #ifdef BHYVE_SNAPSHOT
 int vpmtmr_snapshot(struct vpmtmr *vpmtmr, struct vm_snapshot_meta *meta);
 #endif

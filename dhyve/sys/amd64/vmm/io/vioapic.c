@@ -47,6 +47,7 @@
 #include "vmm_lapic.h"
 #include "vlapic.h"
 #include "vioapic.h"
+#include "dhyve_klog.h"
 
 #define	IOREGSEL	0x00
 #define	IOWIN		0x10
@@ -170,8 +171,10 @@ vioapic_set_pinstate(struct vioapic *vioapic, int pin, bool newstate)
 	if (oldcnt == 0 && newcnt == 1) {
 		needintr = true;
 		VIOAPIC_CTR1(vioapic, "ioapic pin%d: asserted", pin);
+		DHYVE_KLOG_IOAPIC_PIN(vioapic->vm, -1, 0, pin, 1);
 	} else if (oldcnt == 1 && newcnt == 0) {
 		VIOAPIC_CTR1(vioapic, "ioapic pin%d: deasserted", pin);
+		DHYVE_KLOG_IOAPIC_PIN(vioapic->vm, -1, 0, pin, 0);
 	} else {
 		VIOAPIC_CTR3(vioapic, "ioapic pin%d: %s, ignored, acnt %d",
 		    pin, pinstate_str(newstate), newcnt);
@@ -367,6 +370,9 @@ vioapic_write(struct vioapic *vioapic, struct vcpu *vcpu, uint32_t addr,
 
 		VIOAPIC_CTR2(vioapic, "ioapic pin%d: redir table entry %#lx",
 		    pin, vioapic->rtbl[pin].reg);
+		DHYVE_KLOG_IOAPIC_REDIR_W(vioapic->vm, -1, 0, pin,
+		    (uint32_t)vioapic->rtbl[pin].reg,
+		    (uint32_t)(vioapic->rtbl[pin].reg >> 32));
 
 		/*
 		 * If any fields in the redirection table entry (except mask
@@ -486,6 +492,7 @@ vioapic_process_eoi(struct vm *vm, int vector)
 		if (vioapic->rtbl[pin].acnt > 0) {
 			VIOAPIC_CTR2(vioapic, "ioapic pin%d: asserted at eoi, "
 			    "acnt %d", pin, vioapic->rtbl[pin].acnt);
+			DHYVE_KLOG_IOAPIC_EOI(vm, -1, 0, pin, vector);
 			vioapic_send_intr(vioapic, pin);
 		}
 	}
@@ -531,6 +538,8 @@ vioapic_snapshot(struct vioapic *vioapic, struct vm_snapshot_meta *meta)
 {
 	int ret;
 	int i;
+
+	ret = 0;
 
 	SNAPSHOT_VAR_OR_LEAVE(vioapic->ioregsel, meta, ret, done);
 

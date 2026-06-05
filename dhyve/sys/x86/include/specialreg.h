@@ -662,6 +662,40 @@
 #define	MSR_IA_GLOBAL_STATUS_RESET	0x390
 #define	MSR_IA_GLOBAL_STATUS_SET	0x391
 #define	 GLOBAL_STATUS_FLAG_TRACETOPAPMI	(1ULL << 55)
+
+/*
+ * Intel Performance Monitoring Fixed Counters
+ */
+#define	MSR_IA32_FIXED_CTR0		0x309	/* Instructions Retired */
+#define	MSR_IA32_FIXED_CTR1		0x30A	/* CPU_CLK_UNHALTED.CORE */
+#define	MSR_IA32_FIXED_CTR2		0x30B	/* CPU_CLK_UNHALTED.REF */
+#define	MSR_IA32_FIXED_CTR_CTRL		0x38D	/* Fixed Counter Control */
+#define	 FIXED_CTR_CTRL_EN_OS		0x1	/* Count in ring 0 */
+#define	 FIXED_CTR_CTRL_EN_USR		0x2	/* Count in ring > 0 */
+#define	 FIXED_CTR_CTRL_ANY_THREAD	0x4	/* Count any thread */
+#define	 FIXED_CTR_CTRL_EN_PMI		0x8	/* Enable PMI on overflow */
+
+/*
+ * Intel Architectural Performance Monitoring - General Purpose Counters
+ * Used by dhyve for deterministic conditional branch counting.
+ */
+#define	MSR_IA32_PMC0			0x0C1	/* General Purpose PMC 0 */
+#define	MSR_IA32_PERFEVTSEL0		0x186	/* Event Select for PMC 0 */
+
+/* IA32_PERFEVTSELx bit fields */
+#define	PERFEVTSEL_EVENT_MASK		0x000000FF	/* Event Select */
+#define	PERFEVTSEL_UMASK_SHIFT		8
+#define	PERFEVTSEL_UMASK_MASK		0x0000FF00	/* Unit Mask */
+#define	PERFEVTSEL_USR			(1ULL << 16)	/* User Mode */
+#define	PERFEVTSEL_OS			(1ULL << 17)	/* OS Mode */
+#define	PERFEVTSEL_INT			(1ULL << 20)	/* PMI on overflow */
+#define	PERFEVTSEL_EN			(1ULL << 22)	/* Enable */
+
+/* BR_INST_RETIRED.CONDITIONAL: event 0xC4, umask 0x01 */
+#define	PERFEVTSEL_BR_COND_RETIRED	\
+	(0xC4 | (0x01 << PERFEVTSEL_UMASK_SHIFT) |	\
+	 PERFEVTSEL_EN | PERFEVTSEL_OS | PERFEVTSEL_USR)
+
 #define	MSR_MC0_CTL		0x400
 #define	MSR_MC0_STATUS		0x401
 #define	MSR_MC0_ADDR		0x402

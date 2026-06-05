@@ -43,9 +43,11 @@
 
 #include <dev/vmm/vmm_ktr.h>
 
+#include "../intel/vmx.h"
 #include "vatpic.h"
 #include "vioapic.h"
 #include "vatpit.h"
+#include "dhyve_klog.h"
 
 static MALLOC_DEFINE(M_VATPIT, "atpit", "bhyve virtual atpit (8254)");
 
@@ -72,6 +74,9 @@ static MALLOC_DEFINE(M_VATPIT, "atpit", "bhyve virtual atpit (8254)");
 #define	PIT_8254_FREQ		1193182
 #define	TIMER_DIV(freq, hz)	(((freq) + (hz) / 2) / (hz))
 
+#define	VATPIT_DET_TICK_NUMERATOR	((uint64_t)PIT_8254_FREQ)
+#define	VATPIT_DET_TICK_DENOMINATOR	2000000000ULL
+
 struct vatpit_callout_arg {
 	struct vatpit	*vatpit;
 	int		channel_num;
@@ -91,6 +96,8 @@ struct channel {
 	struct callout	callout;
 	struct bintime	callout_bt;	/* target time */
 	struct vatpit_callout_arg callout_arg;
+	uint64_t	det_now_tsc;	/* dhyve: vTSC at counter load */
+	uint64_t	det_tick_rem;	/* vTSC->tick remainder at counter load */
 };
 
 struct vatpit {
@@ -100,15 +107,115 @@ struct vatpit {
 	struct bintime	freq_bt;
 
 	struct channel	channel[3];
+
+	/*
+	 * dhyve: Deterministic PIT timer (channel 0 only).
+	 */
+	bool		det_timer_enabled;
+	uint64_t	det_vtsc;		/* current canonical vTSC */
+	uint64_t	det_timer_target;	/* fire at this canonical vTSC */
+	uint64_t	det_timer_period_ticks;	/* PIT ticks between fires */
+	uint64_t	det_timer_target_ticks;	/* elapsed PIT ticks at next fire */
+	int		det_timer_mode;		/* channel 0 mode at arm */
 };
 
+static uint64_t
+vatpit_branch_count(struct vatpit *vatpit)
+{
+	struct vmx_vcpu *vcpu;
+
+	vcpu = vcpu_getcookie(vm_vcpu(vatpit->vm, 0));
+	return (vcpu->branch_count_total);
+}
+
+static uint64_t vatpit_det_ticks(struct vatpit *vatpit, struct channel *c,
+	uint64_t vtsc);
+static uint64_t vatpit_det_target(struct channel *c, uint64_t target_ticks);
+static uint64_t vatpit_delta_ticks(struct vatpit *vatpit, struct channel *c);
+static uint64_t vatpit_det_tick_rem(uint64_t vtsc);
+static uint16_t pit_current_count(struct vatpit *vatpit, struct channel *c);
+
 static void pit_timer_start_cntr0(struct vatpit *vatpit);
+
+static uint64_t
+vatpit_det_ticks(struct vatpit *vatpit, struct channel *c, uint64_t vtsc)
+{
+	uint64_t delta_tsc;
+	uint64_t total_num;
+
+	if (vtsc >= c->det_now_tsc)
+		delta_tsc = vtsc - c->det_now_tsc;
+	else
+		delta_tsc = 0;
+
+	total_num = delta_tsc * VATPIT_DET_TICK_NUMERATOR;
+	total_num += c->det_tick_rem;
+	return (total_num / VATPIT_DET_TICK_DENOMINATOR);
+}
+
+static uint64_t
+vatpit_det_target(struct channel *c, uint64_t target_ticks)
+{
+	uint64_t delta_ticks;
+	uint64_t delta_num;
+
+	delta_ticks = target_ticks;
+	delta_num = delta_ticks * VATPIT_DET_TICK_DENOMINATOR;
+	if (delta_num <= c->det_tick_rem)
+		return (c->det_now_tsc);
+	delta_num -= c->det_tick_rem;
+
+	return (c->det_now_tsc +
+	    howmany(delta_num, VATPIT_DET_TICK_NUMERATOR));
+}
+
+static uint64_t
+vatpit_det_tick_rem(uint64_t vtsc)
+{
+	uint64_t total_num;
+
+	total_num = vtsc * VATPIT_DET_TICK_NUMERATOR;
+	return (total_num % VATPIT_DET_TICK_DENOMINATOR);
+}
+
+static uint16_t
+pit_current_count(struct vatpit *vatpit, struct channel *c)
+{
+	uint64_t delta_ticks;
+
+	delta_ticks = vatpit_delta_ticks(vatpit, c);
+
+	switch (c->mode) {
+	case TIMER_INTTC:
+	case TIMER_SWSTROBE:
+		if (delta_ticks >= c->initial)
+			return (0);
+		return (c->initial - delta_ticks);
+	case TIMER_RATEGEN:
+	case TIMER_SQWAVE:
+	default:
+		return (c->initial - delta_ticks % c->initial);
+	}
+}
+
+static bool
+pit_timer_running(struct channel *c)
+{
+
+	return (c->initial != 0 &&
+	    (c->mode == TIMER_INTTC || c->mode == TIMER_RATEGEN));
+}
 
 static uint64_t
 vatpit_delta_ticks(struct vatpit *vatpit, struct channel *c)
 {
 	struct bintime delta;
 	uint64_t result;
+
+	if (vatpit->det_timer_enabled) {
+		result = vatpit_det_ticks(vatpit, c, vatpit->det_vtsc);
+		return (result);
+	}
 
 	binuptime(&delta);
 	bintime_sub(&delta, &c->now_bt);
@@ -132,6 +239,10 @@ vatpit_get_out(struct vatpit *vatpit, int channel)
 	case TIMER_INTTC:
 		delta_ticks = vatpit_delta_ticks(vatpit, c);
 		out = (delta_ticks >= c->initial);
+		break;
+	case TIMER_SWSTROBE:
+		delta_ticks = vatpit_delta_ticks(vatpit, c);
+		out = (delta_ticks != c->initial);
 		break;
 	default:
 		out = 0;
@@ -185,34 +296,50 @@ pit_timer_start_cntr0(struct vatpit *vatpit)
 	sbintime_t precision;
 
 	c = &vatpit->channel[0];
-	if (c->initial != 0) {
-		delta.sec = 0;
-		delta.frac = vatpit->freq_bt.frac * c->initial;
-		bintime_add(&c->callout_bt, &delta);
-		precision = bttosbt(delta) >> tc_precexp;
+	if (c->initial == 0)
+		return;
 
+	if (vatpit->det_timer_enabled) {
 		/*
-		 * Reset 'callout_bt' if the time that the callout
-		 * was supposed to fire is more than 'c->initial'
-		 * ticks in the past.
+		 * dhyve: Deterministic timer mode.  Convert the PIT
+		 * counter value to an exact vTSC target using
+		 * fixed-point PIT ticks per branch.
 		 */
-		binuptime(&now);
-		if (bintime_cmp(&c->callout_bt, &now, <)) {
-			c->callout_bt = now;
-			bintime_add(&c->callout_bt, &delta);
-		}
-
-		callout_reset_sbt(&c->callout, bttosbt(c->callout_bt),
-		    precision, vatpit_callout_handler, &c->callout_arg,
-		    C_ABSOLUTE);
+		vatpit->det_timer_period_ticks = c->initial;
+		vatpit->det_timer_target_ticks = c->initial;
+		vatpit->det_timer_target = vatpit_det_target(c,
+		    vatpit->det_timer_target_ticks);
+		vatpit->det_timer_mode = c->mode;
+		DHYVE_KLOG_PIT_ARM(vatpit->vm, -1,
+		    vatpit_branch_count(vatpit), c->initial, c->mode);
+		return;
 	}
+
+	delta.sec = 0;
+	delta.frac = vatpit->freq_bt.frac * c->initial;
+	bintime_add(&c->callout_bt, &delta);
+	precision = bttosbt(delta) >> tc_precexp;
+
+	/*
+	 * Reset 'callout_bt' if the time that the callout
+	 * was supposed to fire is more than 'c->initial'
+	 * ticks in the past.
+	 */
+	binuptime(&now);
+	if (bintime_cmp(&c->callout_bt, &now, <)) {
+		c->callout_bt = now;
+		bintime_add(&c->callout_bt, &delta);
+	}
+
+	callout_reset_sbt(&c->callout, bttosbt(c->callout_bt),
+	    precision, vatpit_callout_handler, &c->callout_arg,
+	    C_ABSOLUTE);
 }
 
 static uint16_t
 pit_update_counter(struct vatpit *vatpit, struct channel *c, bool latch)
 {
 	uint16_t lval;
-	uint64_t delta_ticks;
 
 	/* cannot latch a new value until the old one has been consumed */
 	if (latch && c->olbyte != 0)
@@ -229,11 +356,12 @@ pit_update_counter(struct vatpit *vatpit, struct channel *c, bool latch)
 		 */
 		c->initial = TIMER_DIV(PIT_8254_FREQ, 100);
 		binuptime(&c->now_bt);
+		c->det_now_tsc = vatpit->det_vtsc;
+		c->det_tick_rem = vatpit_det_tick_rem(vatpit->det_vtsc);
 		c->status &= ~TIMER_STS_NULLCNT;
 	}
 
-	delta_ticks = vatpit_delta_ticks(vatpit, c);
-	lval = c->initial - delta_ticks % c->initial;
+	lval = pit_current_count(vatpit, c);
 
 	if (latch) {
 		c->olbyte = 2;
@@ -334,6 +462,119 @@ vatpit_update_mode(struct vatpit *vatpit, uint8_t val)
 	return (0);
 }
 
+/*
+ * dhyve: Enable or disable deterministic PIT timer mode.
+ */
+void
+vatpit_set_det_timer(struct vatpit *vatpit, bool enable)
+{
+
+	VATPIT_LOCK(vatpit);
+	vatpit->det_timer_enabled = enable;
+	vatpit->det_vtsc = 0;
+	vatpit->det_timer_target = 0;
+	vatpit->det_timer_period_ticks = 0;
+	vatpit->det_timer_target_ticks = 0;
+	vatpit->det_timer_mode = 0;
+	VATPIT_UNLOCK(vatpit);
+}
+
+/*
+ * dhyve: Update the PIT's canonical vTSC snapshot.
+ */
+void
+vatpit_update_det_tsc(struct vatpit *vatpit, uint64_t vtsc)
+{
+
+	vatpit->det_vtsc = vtsc;
+}
+
+/*
+ * dhyve: Deterministic PIT timer check.
+ * Returns true if the timer fired (IRQ pulsed).
+ */
+bool
+vatpit_det_timer_check(struct vatpit *vatpit, uint64_t branch_count,
+	uint64_t vtsc)
+{
+	uint64_t target;
+	uint64_t target_ticks;
+	uint64_t period_ticks;
+	int mode;
+	bool fired;
+
+	fired = false;
+	VATPIT_LOCK(vatpit);
+	vatpit->det_vtsc = vtsc;
+	if (!vatpit->det_timer_enabled || vatpit->det_timer_target == 0) {
+		VATPIT_UNLOCK(vatpit);
+		return (false);
+	}
+	target = vatpit->det_timer_target;
+	target_ticks = vatpit->det_timer_target_ticks;
+	period_ticks = vatpit->det_timer_period_ticks;
+	mode = vatpit->det_timer_mode;
+
+	if (vtsc >= target) {
+		DHYVE_KLOG_PIT_FIRE(vatpit->vm, -1,
+		    branch_count, vtsc, target, mode);
+		vatpic_pulse_irq(vatpit->vm, 0);
+		vioapic_pulse_irq(vatpit->vm, 2);
+
+		if (mode == TIMER_RATEGEN && period_ticks != 0) {
+			do {
+				target_ticks += period_ticks;
+				vatpit->det_timer_target_ticks = target_ticks;
+				vatpit->det_timer_target = vatpit_det_target(&vatpit->channel[0],
+				    target_ticks);
+			} while (vatpit->det_timer_target <= vtsc);
+		} else {
+			vatpit->det_timer_target = 0;
+			vatpit->det_timer_target_ticks = 0;
+		}
+		fired = true;
+	}
+	VATPIT_UNLOCK(vatpit);
+
+	return (fired);
+}
+
+/*
+ * dhyve: Return the deterministic PIT timer target.
+ * Returns 0 if the timer is not armed.
+ */
+uint64_t
+vatpit_det_timer_target(struct vatpit *vatpit)
+{
+	uint64_t target;
+
+	VATPIT_LOCK(vatpit);
+	if (!vatpit->det_timer_enabled || vatpit->det_timer_target == 0) {
+		VATPIT_UNLOCK(vatpit);
+		return (0);
+	}
+	target = vatpit->det_timer_target;
+	VATPIT_UNLOCK(vatpit);
+	return (target);
+}
+
+void
+vatpit_det_timer_state(struct vatpit *vatpit, uint64_t *vtsc,
+    uint64_t *target, uint64_t *period_ticks, uint64_t *target_ticks,
+    int *mode, uint16_t *initial, bool *enabled)
+{
+
+	VATPIT_LOCK(vatpit);
+	*vtsc = vatpit->det_vtsc;
+	*target = vatpit->det_timer_target;
+	*period_ticks = vatpit->det_timer_period_ticks;
+	*target_ticks = vatpit->det_timer_target_ticks;
+	*mode = vatpit->det_timer_mode;
+	*initial = vatpit->channel[0].initial;
+	*enabled = vatpit->det_timer_enabled;
+	VATPIT_UNLOCK(vatpit);
+}
+
 int
 vatpit_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *eax)
 {
@@ -402,6 +643,9 @@ vatpit_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *eax)
 			c->crbyte = 0;
 			c->initial = c->cr[0] | (uint16_t)c->cr[1] << 8;
 			binuptime(&c->now_bt);
+			c->det_now_tsc = vatpit->det_vtsc;
+			c->det_tick_rem =
+			    vatpit_det_tick_rem(vatpit->det_vtsc);
 			/* Start an interval timer for channel 0 */
 			if (port == TIMER_CNTR0) {
 				c->callout_bt = c->now_bt;
@@ -474,26 +718,71 @@ vatpit_cleanup(struct vatpit *vatpit)
 }
 
 #ifdef BHYVE_SNAPSHOT
+static size_t
+vatpit_snapshot_channel_size(bool legacy_format)
+{
+ 	size_t size;
+
+ 	size = sizeof(int) + sizeof(uint16_t) + sizeof(time_t) +
+ 	    sizeof(uint64_t) + 2 + 2 + sizeof(bool) + sizeof(uint8_t) +
+ 	    sizeof(int);
+ 	if (!legacy_format)
+ 		size += sizeof(int);
+ 	size += sizeof(int) + sizeof(time_t) + sizeof(uint64_t);
+ 	if (!legacy_format)
+ 		size += sizeof(uint64_t) * 2;
+
+ 	return (size);
+}
+
+static size_t
+vatpit_snapshot_size(bool legacy_format)
+{
+
+ 	return (sizeof(time_t) + sizeof(uint64_t) +
+ 	    nitems(((struct vatpit *)0)->channel) *
+ 	    vatpit_snapshot_channel_size(legacy_format) + sizeof(bool) +
+ 	    sizeof(uint64_t) * 4 + sizeof(int));
+}
+
 int
 vatpit_snapshot(struct vatpit *vatpit, struct vm_snapshot_meta *meta)
 {
+	bool legacy_format;
 	int ret;
 	int i;
+	size_t snapshot_size;
 	struct channel *channel;
+
+	ret = 0;
+	legacy_format = false;
+	if (meta->op == VM_SNAPSHOT_RESTORE) {
+		snapshot_size = meta->buffer.buf_size;
+		if (snapshot_size == vatpit_snapshot_size(true))
+			legacy_format = true;
+		else if (snapshot_size != vatpit_snapshot_size(false))
+			return (EINVAL);
+	}
 
 	SNAPSHOT_VAR_OR_LEAVE(vatpit->freq_bt.sec, meta, ret, done);
 	SNAPSHOT_VAR_OR_LEAVE(vatpit->freq_bt.frac, meta, ret, done);
 
-	/* properly restore timers; they will NOT work currently */
-	printf("%s: snapshot restore does not reset timers!\r\n", __func__);
-
 	for (i = 0; i < nitems(vatpit->channel); i++) {
+		time_t bt_sec;
+		uint64_t bt_frac;
+
 		channel = &vatpit->channel[i];
 
 		SNAPSHOT_VAR_OR_LEAVE(channel->mode, meta, ret, done);
 		SNAPSHOT_VAR_OR_LEAVE(channel->initial, meta, ret, done);
-		SNAPSHOT_VAR_OR_LEAVE(channel->now_bt.sec, meta, ret, done);
-		SNAPSHOT_VAR_OR_LEAVE(channel->now_bt.frac, meta, ret, done);
+		bt_sec = vatpit->det_timer_enabled ? 0 : channel->now_bt.sec;
+		bt_frac = vatpit->det_timer_enabled ? 0 : channel->now_bt.frac;
+		SNAPSHOT_VAR_OR_LEAVE(bt_sec, meta, ret, done);
+		SNAPSHOT_VAR_OR_LEAVE(bt_frac, meta, ret, done);
+		if (meta->op == VM_SNAPSHOT_RESTORE) {
+			channel->now_bt.sec = bt_sec;
+			channel->now_bt.frac = bt_frac;
+		}
 		SNAPSHOT_BUF_OR_LEAVE(channel->cr, sizeof(channel->cr),
 			meta, ret, done);
 		SNAPSHOT_BUF_OR_LEAVE(channel->ol, sizeof(channel->ol),
@@ -501,13 +790,78 @@ vatpit_snapshot(struct vatpit *vatpit, struct vm_snapshot_meta *meta)
 		SNAPSHOT_VAR_OR_LEAVE(channel->slatched, meta, ret, done);
 		SNAPSHOT_VAR_OR_LEAVE(channel->status, meta, ret, done);
 		SNAPSHOT_VAR_OR_LEAVE(channel->crbyte, meta, ret, done);
+		if (!legacy_format)
+			SNAPSHOT_VAR_OR_LEAVE(channel->olbyte, meta, ret, done);
+		else if (meta->op == VM_SNAPSHOT_RESTORE)
+			channel->olbyte = 0;
 		SNAPSHOT_VAR_OR_LEAVE(channel->frbyte, meta, ret, done);
-		SNAPSHOT_VAR_OR_LEAVE(channel->callout_bt.sec, meta, ret, done);
-		SNAPSHOT_VAR_OR_LEAVE(channel->callout_bt.frac, meta, ret,
-			done);
+		bt_sec = vatpit->det_timer_enabled ? 0 : channel->callout_bt.sec;
+		bt_frac = vatpit->det_timer_enabled ? 0 : channel->callout_bt.frac;
+		SNAPSHOT_VAR_OR_LEAVE(bt_sec, meta, ret, done);
+		SNAPSHOT_VAR_OR_LEAVE(bt_frac, meta, ret, done);
+		if (meta->op == VM_SNAPSHOT_RESTORE) {
+			channel->callout_bt.sec = bt_sec;
+			channel->callout_bt.frac = bt_frac;
+		}
+		if (!legacy_format) {
+			SNAPSHOT_VAR_OR_LEAVE(channel->det_now_tsc, meta, ret,
+			    done);
+			SNAPSHOT_VAR_OR_LEAVE(channel->det_tick_rem, meta, ret,
+			    done);
+		} else if (meta->op == VM_SNAPSHOT_RESTORE) {
+			channel->det_now_tsc = 0;
+			channel->det_tick_rem = 0;
+		}
+	}
+
+	SNAPSHOT_VAR_OR_LEAVE(vatpit->det_timer_enabled, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vatpit->det_vtsc, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vatpit->det_timer_target, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vatpit->det_timer_period_ticks, meta, ret,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vatpit->det_timer_target_ticks, meta, ret,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vatpit->det_timer_mode, meta, ret, done);
+	if (meta->op == VM_SNAPSHOT_RESTORE && legacy_format) {
+		for (i = 0; i < nitems(vatpit->channel); i++) {
+			channel = &vatpit->channel[i];
+			channel->det_now_tsc = vatpit->det_vtsc;
+			channel->det_tick_rem =
+			    vatpit_det_tick_rem(vatpit->det_vtsc);
+		}
 	}
 
 done:
 	return (ret);
+}
+
+int
+vatpit_restore_time(struct vatpit *vatpit)
+{
+	struct channel *c;
+	int i;
+
+	VATPIT_LOCK(vatpit);
+	for (i = 0; i < nitems(vatpit->channel); i++) {
+		c = &vatpit->channel[i];
+		callout_stop(&c->callout);
+	}
+
+	for (i = 0; i < nitems(vatpit->channel); i++) {
+		c = &vatpit->channel[i];
+		if (i != 0 || !pit_timer_running(c))
+			continue;
+
+		if (vatpit->det_timer_enabled) {
+			if (vatpit->det_timer_target == 0)
+				vatpit->det_timer_mode = c->mode;
+			continue;
+		}
+
+		pit_timer_start_cntr0(vatpit);
+	}
+	VATPIT_UNLOCK(vatpit);
+
+	return (0);
 }
 #endif

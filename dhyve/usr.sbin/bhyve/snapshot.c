@@ -58,6 +58,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+
+#include "director_runtime.h"
 #include <pthread_np.h>
 #include <sysexits.h>
 #include <stdbool.h>
@@ -1216,6 +1218,7 @@ static int
 vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
     bool stop_vm)
 {
+	bool already_paused = false;
 	int fd_checkpoint = 0, kdata_fd = 0, fd_meta;
 	int ret = 0;
 	int error = 0;
@@ -1231,14 +1234,14 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
 		return (-1);
 	}
 
-	kdata_fd = openat(fddir, kdata_filename, O_WRONLY | O_CREAT | O_TRUNC, 0700);
+	kdata_fd = openat(fddir, kdata_filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (kdata_fd < 0) {
 		perror("Failed to open kernel data snapshot file.");
 		error = -1;
 		goto done;
 	}
 
-	fd_checkpoint = openat(fddir, checkpoint_file, O_RDWR | O_CREAT | O_TRUNC, 0700);
+	fd_checkpoint = openat(fddir, checkpoint_file, O_RDWR | O_CREAT | O_TRUNC, 0644);
 
 	if (fd_checkpoint < 0) {
 		perror("Failed to create checkpoint file");
@@ -1252,7 +1255,7 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
 		goto done;
 	}
 
-	fd_meta = openat(fddir, meta_filename, O_WRONLY | O_CREAT | O_TRUNC, 0700);
+	fd_meta = openat(fddir, meta_filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd_meta != -1)
 		meta_file = fdopen(fd_meta, "w");
 	if (meta_file == NULL) {
@@ -1267,7 +1270,9 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
 		goto done;
 	}
 
-	vm_vcpu_pause(ctx);
+	already_paused = director_runtime_stop_pending();
+	if (!already_paused)
+		vm_vcpu_pause(ctx);
 
 	ret = vm_pause_devices();
 	if (ret != 0) {
@@ -1315,7 +1320,8 @@ done:
 	ret = vm_resume_devices();
 	if (ret != 0)
 		fprintf(stderr, "Could not resume devices\r\n");
-	vm_vcpu_resume(ctx);
+	if (!already_paused)
+		vm_vcpu_resume(ctx);
 	if (fd_checkpoint > 0)
 		close(fd_checkpoint);
 	if (meta_filename != NULL)

@@ -57,6 +57,12 @@ emulate_wrmsr(struct vcpu *vcpu __unused, uint32_t num, uint64_t val __unused)
 			return (0);
 		case MSR_BIOS_SIGN:
 			return (0);
+		case MSR_MISC_FEATURE_ENABLES:
+			/*
+			 * Linux writes this MSR early during boot to
+			 * disable CPUID faulting.  Ignore writes.
+			 */
+			return (0);
 		default:
 			break;
 		}
@@ -112,6 +118,7 @@ emulate_rdmsr(struct vcpu *vcpu __unused, uint32_t num, uint64_t *val)
 		case MSR_PP1_ENERGY_STATUS:
 		case MSR_DRAM_ENERGY_STATUS:
 		case MSR_MISC_FEATURE_ENABLES:
+		case 0x34:		/* MSR_SMI_COUNT */
 			*val = 0;
 			break;
 		case MSR_RAPL_POWER_UNIT:

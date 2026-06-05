@@ -30,9 +30,14 @@
 #define	_BHYVERUN_H_
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
 
 #define	VMEXIT_CONTINUE		(0)
 #define	VMEXIT_ABORT		(-1)
+#define	VMEXIT_HALT		(1)	/* Clean shutdown (deterministic HLT) */
+#define	VMEXIT_DET_FENCE	(2)	/* Exact branch-count fence reached */
+#define	VMEXIT_DIRECTOR_STOP	(3)	/* Director stop; wait for resume */
 
 extern int guest_ncpus;
 extern uint16_t cpu_cores, cpu_sockets, cpu_threads;
@@ -55,6 +60,7 @@ struct vcpu *fbsdrun_vcpu(int vcpuid);
 void fbsdrun_addcpu(int vcpuid);
 void fbsdrun_deletecpu(int vcpuid);
 int fbsdrun_suspendcpu(int vcpuid);
+int fbsdrun_resumecpu(int vcpuid);
 
 int  fbsdrun_virtio_msix(void);
 
@@ -79,5 +85,6 @@ void bhyve_init_vcpu(struct vcpu *vcpu);
 void bhyve_start_vcpu(struct vcpu *vcpu, bool bsp);
 int bhyve_init_platform(struct vmctx *ctx, struct vcpu *bsp);
 int bhyve_init_platform_late(struct vmctx *ctx, struct vcpu *bsp);
+uint64_t bhyve_devmem_maxaddr(void);
 
 #endif

@@ -43,6 +43,17 @@ int	vhpet_mmio_write(struct vcpu *vcpu, uint64_t gpa, uint64_t val,
 int	vhpet_mmio_read(struct vcpu *vcpu, uint64_t gpa, uint64_t *val,
 	    int size, void *arg);
 int	vhpet_getcap(struct vm_hpet_cap *cap);
+
+void	vhpet_set_det_timer(struct vhpet *vhpet, bool enable);
+bool	vhpet_det_timer_check(struct vhpet *vhpet, uint64_t branch_count,
+	    uint64_t vtsc);
+void	vhpet_update_det_tsc(struct vhpet *vhpet, uint64_t vtsc);
+uint64_t vhpet_det_timer_target(struct vhpet *vhpet);
+void	vhpet_det_timer_state(struct vhpet *vhpet, uint64_t *vtsc,
+	    uint64_t *countbase_tsc, uint64_t *config,
+	    uint64_t *isr, uint64_t *timer_targets,
+	    uint64_t *timer_periods, int ntimers);
+
 #ifdef BHYVE_SNAPSHOT
 int	vhpet_snapshot(struct vhpet *vhpet, struct vm_snapshot_meta *meta);
 int	vhpet_restore_time(struct vhpet *vhpet);

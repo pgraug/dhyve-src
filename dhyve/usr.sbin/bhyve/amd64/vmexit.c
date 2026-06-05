@@ -27,6 +27,8 @@
  */
 
 #include <sys/types.h>
+#include <sys/_iovec.h>
+#include <sys/mman.h>
 
 #include <machine/vmm.h>
 #include <machine/vmm_dev.h>
@@ -38,6 +40,7 @@
 #include <err.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <unistd.h>
 
@@ -46,6 +49,7 @@
 #include "bhyverun.h"
 #include "config.h"
 #include "debug.h"
+#include "director_runtime.h"
 #include "gdb.h"
 #include "inout.h"
 #include "mem.h"
@@ -54,7 +58,13 @@
 #endif
 #include "spinup_ap.h"
 #include "vmexit.h"
+#include "vmcall.h"
+
+#include "dhyve_log.h"
+#include "det_rand.h"
+#include "vtime.h"
 #include "xmsr.h"
+#include "bootrom.h"
 
 void
 vm_inject_fault(struct vcpu *vcpu, int vector, int errcode_valid,
@@ -317,6 +327,12 @@ vmexit_hlt(struct vmctx *ctx __unused, struct vcpu *vcpu __unused,
 	 * Just continue execution with the next instruction. We use
 	 * the HLT VM exit as a way to be friendly with the host
 	 * scheduler.
+	 *
+	 * In deterministic mode, the kernel's HLT time-skip logic
+	 * (in vmx_run) has already advanced vTSC to the next timer
+	 * target and fired the timer, so vm_handle_hlt()
+	 * in the kernel sees the pending interrupt and returns
+	 * immediately.  We just continue.
 	 */
 	return (VMEXIT_CONTINUE);
 }
@@ -431,6 +447,14 @@ static int
 vmexit_debug(struct vmctx *ctx __unused, struct vcpu *vcpu,
     struct vm_run *vmrun __unused)
 {
+	int rc;
+
+	if (director_runtime_debug_pending()) {
+		rc = director_runtime_handle_debug(vcpu_id(vcpu), vmrun->vm_exit);
+		if (rc != VMEXIT_CONTINUE && rc != VMEXIT_HALT)
+			return (VMEXIT_ABORT);
+		return (rc);
+	}
 
 #ifdef BHYVE_SNAPSHOT
 	checkpoint_cpu_suspend(vcpu_id(vcpu));
@@ -481,6 +505,16 @@ vmexit_ipi(struct vmctx *ctx __unused, struct vcpu *vcpu __unused,
 	dmask = vmrun->cpuset;
 	vme = vmrun->vm_exit;
 
+	/*
+	 * In deterministic mode, block AP startup to ensure only
+	 * one vCPU ever runs.
+	 */
+	if (vme->u.ipi.mode == APIC_DELMODE_STARTUP) {
+		dhyve_log_det(DHYVE_LOG_VMEXIT,
+		    "Ignoring AP startup IPI in deterministic mode");
+		return (0);
+	}
+
 	switch (vme->u.ipi.mode) {
 	case APIC_DELMODE_INIT:
 		CPU_FOREACH_ISSET(i, dmask) {
@@ -505,7 +539,217 @@ vmexit_ipi(struct vmctx *ctx __unused, struct vcpu *vcpu __unused,
 	return (error);
 }
 
+static int
+vmexit_rdtsc(struct vmctx *ctx __unused, struct vcpu *vcpu,
+    struct vm_run *vmrun)
+{
+	struct vm_exit *vme;
+	uint64_t vtsc;
+	int error;
+
+	vme = vmrun->vm_exit;
+
+	vtsc = vme->vtsc_total;
+
+	/* Set RAX = low 32 bits, RDX = high 32 bits */
+	error = vm_set_register(vcpu, VM_REG_GUEST_RAX, vtsc & 0xFFFFFFFF);
+	assert(error == 0);
+	error = vm_set_register(vcpu, VM_REG_GUEST_RDX, vtsc >> 32);
+	assert(error == 0);
+
+	/* For RDTSCP, also set RCX = processor ID (always 0 in single-vCPU) */
+	if (vme->u.rdtsc.is_rdtscp) {
+		error = vm_set_register(vcpu, VM_REG_GUEST_RCX, 0);
+		assert(error == 0);
+	}
+
+	/* Advance RIP past the instruction */
+	error = vm_set_register(vcpu, VM_REG_GUEST_RIP,
+	    vme->rip + vme->inst_length);
+	assert(error == 0);
+
+	dhyve_log_det(DHYVE_LOG_VTIME, "RDTSC%s -> %#lx",
+	    vme->u.rdtsc.is_rdtscp ? "P" : "", vtsc);
+
+	return (VMEXIT_CONTINUE);
+}
+
+/*
+ * Handle RDRAND/RDSEED VM exit.
+ * Return deterministic random value from the seeded PRNG.
+ */
+static int
+vmexit_rdrand(struct vmctx *ctx __unused, struct vcpu *vcpu,
+    struct vm_run *vmrun)
+{
+	struct vm_exit *vme;
+	uint64_t rflags, val, cs_base;
+	uint32_t cs_limit, cs_access;
+	uint8_t *inst;
+	int error, fault, reg, operand_size;
+	int rex_w, rex_b;
+	int has_prefix_66;
+	int modrm;
+
+	vme = vmrun->vm_exit;
+
+	/*
+	 * Read instruction bytes from guest memory.
+	 */
+	struct iovec iov[2];
+	uint8_t instbuf[8];
+	uint64_t gla;
+
+	error = vm_get_desc(vcpu, VM_REG_GUEST_CS, &cs_base, &cs_limit,
+	    &cs_access);
+	if (error != 0) {
+		dhyve_log_det(DHYVE_LOG_VMCALL,
+		    "RDRAND: failed to read CS descriptor");
+		return (VMEXIT_ABORT);
+	}
+	gla = cs_base + vme->rip;
+
+	error = vm_copy_setup(vcpu, &vme->u.rdrand.paging, gla,
+	    sizeof(instbuf), PROT_READ | PROT_EXEC, iov, nitems(iov),
+	    &fault);
+	if (error == 0 && !fault) {
+		vm_copyin(iov, instbuf, sizeof(instbuf));
+	} else {
+		/*
+		 * vm_copy_setup failed. The instruction may be in the
+		 * bootrom region which is not covered by vm_map_gpa.
+		 * Try to read directly from the bootrom mapping.
+		 */
+		uint64_t gpa_try = gla; /* flat paging: gla == gpa */
+		void *romaddr = bootrom_map_gpa(gpa_try, sizeof(instbuf));
+		if (romaddr != NULL) {
+			memcpy(instbuf, romaddr, sizeof(instbuf));
+		} else {
+			dhyve_log_det(DHYVE_LOG_VMCALL,
+			    "RDRAND: failed to read instruction at "
+			    "RIP=%#lx gla=%#lx", vme->rip, gla);
+			return (VMEXIT_ABORT);
+		}
+	}
+
+	inst = instbuf;
+	rex_w = 0;
+	rex_b = 0;
+	has_prefix_66 = 0;
+
+	/* Parse prefixes */
+	while (1) {
+		if (*inst == 0x66) {
+			has_prefix_66 = 1;
+			inst++;
+		} else if ((*inst & 0xF0) == 0x40) {
+			/* REX prefix */
+			rex_w = (*inst >> 3) & 1;
+			rex_b = *inst & 1;
+			inst++;
+		} else if (*inst == 0xF2 || *inst == 0xF3 ||
+		    *inst == 0x2E || *inst == 0x3E || *inst == 0x26 ||
+		    *inst == 0x64 || *inst == 0x65 || *inst == 0x36) {
+			/* Other prefixes we can skip */
+			inst++;
+		} else {
+			break;
+		}
+	}
+
+	/* Should now be at 0x0F 0xC7 */
+	if (inst[0] != 0x0F || inst[1] != 0xC7) {
+		dhyve_log_det(DHYVE_LOG_VMCALL,
+		    "RDRAND: unexpected opcode %02x %02x at RIP=%#lx",
+		    inst[0], inst[1], vme->rip);
+		return (VMEXIT_ABORT);
+	}
+
+	modrm = inst[2];
+	reg = modrm & 0x07;
+	if (rex_b)
+		reg += 8;
+
+	/* Determine operand size */
+	if (has_prefix_66) {
+		operand_size = 16;
+	} else if (rex_w) {
+		operand_size = 64;
+	} else {
+		operand_size = 32;
+	}
+
+	/* Generate deterministic random value */
+	val = det_rand_u64(&det_rand_global);
+
+	/* Mask to operand size */
+	if (operand_size == 16) {
+		val &= 0xFFFF;
+	} else if (operand_size == 32) {
+		val &= 0xFFFFFFFF;
+	}
+
+	/* Map register number to VM_REG_GUEST_* */
+	static const int regmap[] = {
+		VM_REG_GUEST_RAX, VM_REG_GUEST_RCX, VM_REG_GUEST_RDX,
+		VM_REG_GUEST_RBX, VM_REG_GUEST_RSP, VM_REG_GUEST_RBP,
+		VM_REG_GUEST_RSI, VM_REG_GUEST_RDI, VM_REG_GUEST_R8,
+		VM_REG_GUEST_R9, VM_REG_GUEST_R10, VM_REG_GUEST_R11,
+		VM_REG_GUEST_R12, VM_REG_GUEST_R13, VM_REG_GUEST_R14,
+		VM_REG_GUEST_R15
+	};
+
+	error = vm_set_register(vcpu, regmap[reg], val);
+	assert(error == 0);
+
+	/* Set CF=1 to indicate success */
+	error = vm_get_register(vcpu, VM_REG_GUEST_RFLAGS, &rflags);
+	assert(error == 0);
+	rflags |= 0x1;  /* CF */
+	rflags &= ~(0x800 | 0x80 | 0x40 | 0x10 | 0x4);  /* Clear OF,SF,ZF,AF,PF */
+	error = vm_set_register(vcpu, VM_REG_GUEST_RFLAGS, rflags);
+	assert(error == 0);
+
+	/* Advance RIP past the instruction */
+	error = vm_set_register(vcpu, VM_REG_GUEST_RIP,
+	    vme->rip + vme->inst_length);
+	assert(error == 0);
+
+	dhyve_log_det(DHYVE_LOG_VMCALL, "%s r%d (%d-bit) -> %#lx",
+	    vme->u.rdrand.is_rdseed ? "RDSEED" : "RDRAND",
+	    reg, operand_size, val);
+
+	return (VMEXIT_CONTINUE);
+}
+
+/*
+ * dhyve: Handle paging/EPT faults passed from kernel.
+ */
+static int
+vmexit_paging(struct vmctx *ctx __unused, struct vcpu *vcpu __unused,
+    struct vm_run *vmrun)
+{
+	struct vm_exit *vme;
+
+	vme = vmrun->vm_exit;
+
+	EPRINTLN("Unexpected paging exit at gpa %#lx, fault_type %d",
+	    vme->u.paging.gpa, vme->u.paging.fault_type);
+	return (VMEXIT_ABORT);
+}
+
 int vmexit_task_switch(struct vmctx *, struct vcpu *, struct vm_run *);
+
+/*
+ * dhyve: The VM has reached the exact armed branch-count target.
+ */
+static int
+vmexit_det_fence(struct vmctx *ctx __unused, struct vcpu *vcpu __unused,
+    struct vm_run *vmrun __unused)
+{
+
+	return (VMEXIT_DET_FENCE);
+}
 
 const vmexit_handler_t vmexit_handlers[VM_EXITCODE_MAX] = {
 	[VM_EXITCODE_INOUT]  = vmexit_inout,
@@ -517,6 +761,7 @@ const vmexit_handler_t vmexit_handlers[VM_EXITCODE_MAX] = {
 	[VM_EXITCODE_RDMSR]  = vmexit_rdmsr,
 	[VM_EXITCODE_WRMSR]  = vmexit_wrmsr,
 	[VM_EXITCODE_MTRAP]  = vmexit_mtrap,
+	[VM_EXITCODE_PAGING] = vmexit_paging,
 	[VM_EXITCODE_INST_EMUL] = vmexit_inst_emul,
 	[VM_EXITCODE_SUSPENDED] = vmexit_suspend,
 	[VM_EXITCODE_TASK_SWITCH] = vmexit_task_switch,
@@ -526,4 +771,8 @@ const vmexit_handler_t vmexit_handlers[VM_EXITCODE_MAX] = {
 	[VM_EXITCODE_HLT] = vmexit_hlt,
 	[VM_EXITCODE_PAUSE] = vmexit_pause,
 	[VM_EXITCODE_DB] = vmexit_db,
+	[VM_EXITCODE_VMCALL] = vmexit_vmcall,
+	[VM_EXITCODE_RDTSC] = vmexit_rdtsc,
+	[VM_EXITCODE_RDRAND] = vmexit_rdrand,
+	[VM_EXITCODE_DET_FENCE] = vmexit_det_fence,
 };

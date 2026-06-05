@@ -1317,3 +1317,26 @@ vm_get_ioctls(size_t *len)
 	*len = vm_ioctl_ncmds;
 	return (NULL);
 }
+
+/*
+ * dhyve: Deterministic branch-count fence.
+ */
+int
+vm_det_fence_arm(struct vcpu *vcpu, uint64_t target)
+{
+	struct vm_det_fence fence;
+
+	bzero(&fence, sizeof(fence));
+	fence.target = target;
+	return (vcpu_ioctl(vcpu, VM_DET_FENCE_ARM, &fence));
+}
+
+int
+vm_det_fence_disarm(struct vcpu *vcpu)
+{
+	struct vm_det_fence fence;
+
+	bzero(&fence, sizeof(fence));
+	fence.target = 0;
+	return (vcpu_ioctl(vcpu, VM_DET_FENCE_ARM, &fence));
+}

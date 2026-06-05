@@ -56,7 +56,11 @@
 
 #include "bhyverun.h"
 #include "debug.h"
+#include "det_rand.h"
 #include "pci_emul.h"
+#ifdef BHYVE_SNAPSHOT
+#include "snapshot.h"
+#endif
 #include "virtio.h"
 
 #define VTRND_RINGSZ	64
@@ -74,11 +78,13 @@ struct pci_vtrnd_softc {
 	struct vqueue_info  vrsc_vq;
 	pthread_mutex_t     vrsc_mtx;
 	uint64_t            vrsc_cfg;
-	int                 vrsc_fd;
 };
 
 static void pci_vtrnd_reset(void *);
 static void pci_vtrnd_notify(void *, struct vqueue_info *);
+#ifdef BHYVE_SNAPSHOT
+static int pci_vtrnd_snapshot(void *, struct vm_snapshot_meta *);
+#endif
 
 static struct virtio_consts vtrnd_vi_consts = {
 	.vc_name =	"vtrnd",
@@ -87,6 +93,9 @@ static struct virtio_consts vtrnd_vi_consts = {
 	.vc_reset =	pci_vtrnd_reset,
 	.vc_qnotify =	pci_vtrnd_notify,
 	.vc_hv_caps =	0,
+#ifdef BHYVE_SNAPSHOT
+	.vc_snapshot =	pci_vtrnd_snapshot,
+#endif
 };
 
 static void
@@ -105,27 +114,19 @@ static void
 pci_vtrnd_notify(void *vsc, struct vqueue_info *vq)
 {
 	struct iovec iov;
-	struct pci_vtrnd_softc *sc;
 	struct vi_req req;
 	int len, n;
 
-	sc = vsc;
-
-	if (sc->vrsc_fd < 0) {
-		vq_endchains(vq, 0);
-		return;
-	}
+	(void)vsc;
 
 	while (vq_has_descs(vq)) {
 		n = vq_getchain(vq, &iov, 1, &req);
 		assert(n == 1);
 
-		len = read(sc->vrsc_fd, iov.iov_base, iov.iov_len);
+		det_rand_bytes(&det_rand_global, iov.iov_base, iov.iov_len);
+		len = (int)iov.iov_len;
 
 		DPRINTF(("vtrnd: vtrnd_notify(): %d", len));
-
-		/* Catastrophe if unable to read from /dev/random */
-		assert(len > 0);
 
 		/*
 		 * Release this chain and handle more
@@ -135,41 +136,29 @@ pci_vtrnd_notify(void *vsc, struct vqueue_info *vq)
 	vq_endchains(vq, 1);	/* Generate interrupt if appropriate. */
 }
 
+#ifdef BHYVE_SNAPSHOT
+static int
+pci_vtrnd_snapshot(void *vsc __unused, struct vm_snapshot_meta *meta)
+{
+	int ret;
+
+	ret = 0;
+	SNAPSHOT_VAR_OR_LEAVE(det_rand_global.s[0], meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(det_rand_global.s[1], meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(det_rand_global.s[2], meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(det_rand_global.s[3], meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(det_rand_global.call_count, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(det_rand_global.initialized, meta, ret, done);
+
+done:
+	return (ret);
+}
+#endif
 
 static int
 pci_vtrnd_init(struct pci_devinst *pi, nvlist_t *nvl __unused)
 {
 	struct pci_vtrnd_softc *sc;
-	int fd;
-	int len;
-	uint8_t v;
-#ifndef WITHOUT_CAPSICUM
-	cap_rights_t rights;
-#endif
-
-	/*
-	 * Should always be able to open /dev/random.
-	 */
-	fd = open("/dev/random", O_RDONLY | O_NONBLOCK);
-
-	assert(fd >= 0);
-
-#ifndef WITHOUT_CAPSICUM
-	cap_rights_init(&rights, CAP_READ);
-	if (caph_rights_limit(fd, &rights) == -1)
-		errx(EX_OSERR, "Unable to apply rights for sandbox");
-#endif
-
-	/*
-	 * Check that device is seeded and non-blocking.
-	 */
-	len = read(fd, &v, sizeof(v));
-	if (len <= 0) {
-		WPRINTF(("vtrnd: /dev/random not ready, read(): %d", len));
-		close(fd);
-		return (1);
-	}
-
 	sc = calloc(1, sizeof(struct pci_vtrnd_softc));
 
 	pthread_mutex_init(&sc->vrsc_mtx, NULL);
@@ -178,9 +167,6 @@ pci_vtrnd_init(struct pci_devinst *pi, nvlist_t *nvl __unused)
 	sc->vrsc_vs.vs_mtx = &sc->vrsc_mtx;
 
 	sc->vrsc_vq.vq_qsize = VTRND_RINGSZ;
-
-	/* keep /dev/random opened while emulating */
-	sc->vrsc_fd = fd;
 
 	/* initialize config space */
 	pci_set_cfgdata16(pi, PCIR_DEVICE, VIRTIO_DEV_RANDOM);

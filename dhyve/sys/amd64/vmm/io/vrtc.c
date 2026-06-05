@@ -50,6 +50,8 @@
 #include "vioapic.h"
 #include "vrtc.h"
 
+#include "dhyve_klog.h"
+
 /* Register layout of the RTC */
 struct rtcdev {
 	uint8_t	sec;
@@ -81,6 +83,16 @@ struct vrtc {
 	sbintime_t	base_uptime;
 	time_t		base_rtctime;
 	struct rtcdev	rtcdev;
+	/* dhyve: deterministic mode */
+	bool		det_enabled;
+	uint64_t	det_vtsc;
+
+	/*
+	 * dhyve: Deterministic RTC timer.
+	 */
+#define	VRTC_DET_TSC_FREQ	2000000000ULL
+	uint64_t	det_timer_target;	/* fire at this canonical vTSC */
+	uint64_t	det_timer_period;	/* period in vTSC ticks */
 };
 
 #define	VRTC_LOCK(vrtc)		mtx_lock(&((vrtc)->mtx))
@@ -104,6 +116,7 @@ struct vrtc {
 
 static void vrtc_callout_handler(void *arg);
 static void vrtc_set_reg_c(struct vrtc *vrtc, uint8_t newval);
+static void vrtc_det_timer_arm(struct vrtc *vrtc);
 
 static MALLOC_DEFINE(M_VRTC, "vrtc", "bhyve virtual rtc");
 
@@ -156,13 +169,20 @@ vrtc_curtime(struct vrtc *vrtc, sbintime_t *basetime)
 	t = vrtc->base_rtctime;
 	*basetime = vrtc->base_uptime;
 	if (update_enabled(vrtc)) {
-		now = sbinuptime();
-		delta = now - vrtc->base_uptime;
-		KASSERT(delta >= 0, ("vrtc_curtime: uptime went backwards: "
-		    "%#lx to %#lx", vrtc->base_uptime, now));
-		secs = delta / SBT_1S;
-		t += secs;
-		*basetime += secs * SBT_1S;
+		if (vrtc->det_enabled) {
+			secs = vrtc->det_vtsc / VRTC_DET_TSC_FREQ;
+			t += secs;
+			*basetime += secs * SBT_1S;
+		} else {
+			now = sbinuptime();
+			delta = now - vrtc->base_uptime;
+			KASSERT(delta >= 0,
+			    ("vrtc_curtime: uptime went backwards: "
+			    "%#lx to %#lx", vrtc->base_uptime, now));
+			secs = delta / SBT_1S;
+			t += secs;
+			*basetime += secs * SBT_1S;
+		}
 	}
 	return (t);
 }
@@ -519,11 +539,77 @@ vrtc_freq(struct vrtc *vrtc)
 	}
 }
 
+/*
+ * dhyve: Compute the deterministic timer period in vTSC ticks
+ * from the RTC interrupt configuration.
+ */
+static uint64_t
+vrtc_det_freq_tsc(struct vrtc *vrtc)
+{
+	int ratesel;
+
+	/*
+	 * Frequencies in Hz indexed by rate select.  Matches the
+	 * sbintime_t table in vrtc_freq().
+	 */
+	static const uint64_t freq_hz[16] = {
+		0, 256, 128, 8192, 4096, 2048, 1024, 512,
+		256, 128, 64, 32, 16, 8, 4, 2,
+	};
+
+	KASSERT(VRTC_LOCKED(vrtc), ("%s: vrtc not locked", __func__));
+
+	if (pintr_enabled(vrtc) && divider_enabled(vrtc->rtcdev.reg_a)) {
+		ratesel = vrtc->rtcdev.reg_a & 0xf;
+		if (freq_hz[ratesel] == 0)
+			return (0);
+		return (VRTC_DET_TSC_FREQ / freq_hz[ratesel]);
+	} else if (aintr_enabled(vrtc) && update_enabled(vrtc)) {
+		return (VRTC_DET_TSC_FREQ);	/* 1 Hz */
+	} else if (uintr_enabled(vrtc) && update_enabled(vrtc)) {
+		return (VRTC_DET_TSC_FREQ);	/* 1 Hz */
+	} else {
+		return (0);
+	}
+}
+
+/*
+ * dhyve: Arm the deterministic RTC timer.
+ */
+static void
+vrtc_det_timer_arm(struct vrtc *vrtc)
+{
+	uint64_t period;
+
+	KASSERT(VRTC_LOCKED(vrtc), ("%s: vrtc not locked", __func__));
+
+	if (!vrtc->det_enabled)
+		return;
+
+	period = vrtc_det_freq_tsc(vrtc);
+	if (period == 0) {
+		/* No interrupts enabled — disarm */
+		vrtc->det_timer_target = 0;
+		vrtc->det_timer_period = 0;
+		return;
+	}
+
+	vrtc->det_timer_period = period;
+	vrtc->det_timer_target = vrtc->det_vtsc + period;
+}
+
 static void
 vrtc_callout_reset(struct vrtc *vrtc, sbintime_t freqsbt)
 {
 
 	KASSERT(VRTC_LOCKED(vrtc), ("%s: vrtc not locked", __func__));
+
+	if (vrtc->det_enabled) {
+		if (callout_active(&vrtc->callout))
+			callout_stop(&vrtc->callout);
+		vrtc_det_timer_arm(vrtc);
+		return;
+	}
 
 	if (freqsbt == 0) {
 		if (callout_active(&vrtc->callout)) {
@@ -618,6 +704,8 @@ vrtc_set_reg_c(struct vrtc *vrtc, uint8_t newval)
 
 	if (!oldirqf && newirqf) {
 		VM_CTR1(vrtc->vm, "RTC irq %d asserted", RTC_IRQ);
+		DHYVE_KLOG_RTC_INTR(vrtc->vm, -1, 0,
+		    rtc->reg_c, newval);
 		vatpic_pulse_irq(vrtc->vm, RTC_IRQ);
 		vioapic_pulse_irq(vrtc->vm, RTC_IRQ);
 	} else if (oldirqf && !newirqf) {
@@ -650,7 +738,12 @@ vrtc_set_reg_b(struct vrtc *vrtc, uint8_t newval)
 	if (changed & RTCSB_HALT) {
 		if ((newval & RTCSB_HALT) == 0) {
 			rtctime = rtc_to_secs(vrtc);
-			basetime = sbinuptime();
+			if (vrtc->det_enabled) {
+				basetime = (vrtc->det_vtsc /
+				    VRTC_DET_TSC_FREQ) * SBT_1S;
+			} else {
+				basetime = sbinuptime();
+			}
 			if (rtctime == VRTC_BROKEN_TIME) {
 				if (rtc_flag_broken_time)
 					return (-1);
@@ -723,7 +816,12 @@ vrtc_set_reg_a(struct vrtc *vrtc, uint8_t newval)
 		 * maintain the illusion that the RTC date/time was frozen
 		 * while the dividers were disabled.
 		 */
-		vrtc->base_uptime = sbinuptime();
+		if (vrtc->det_enabled) {
+			vrtc->base_uptime = (vrtc->det_vtsc /
+			    VRTC_DET_TSC_FREQ) * SBT_1S;
+		} else {
+			vrtc->base_uptime = sbinuptime();
+		}
 		VM_CTR2(vrtc->vm, "RTC divider out of reset at %#lx/%#lx",
 		    vrtc->base_rtctime, vrtc->base_uptime);
 	} else {
@@ -755,7 +853,12 @@ vrtc_set_time(struct vm *vm, time_t secs)
 
 	vrtc = vm_rtc(vm);
 	VRTC_LOCK(vrtc);
-	error = vrtc_time_update(vrtc, secs, sbinuptime());
+	if (vrtc->det_enabled) {
+		error = vrtc_time_update(vrtc, secs,
+		    (vrtc->det_vtsc / VRTC_DET_TSC_FREQ) * SBT_1S);
+	} else {
+		error = vrtc_time_update(vrtc, secs, sbinuptime());
+	}
 	VRTC_UNLOCK(vrtc);
 
 	if (error) {
@@ -914,7 +1017,9 @@ vrtc_data_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *val)
 		}
 		VM_CTR2(vm, "Read value %#x from RTC offset %#x",
 		    *val, offset);
+		DHYVE_KLOG_RTC_REG_R(vm, -1, 0, offset, *val);
 	} else {
+		DHYVE_KLOG_RTC_REG_W(vm, -1, 0, offset, *val);
 		switch (offset) {
 		case 10:
 			VM_CTR1(vm, "RTC reg_a set to %#x", *val);
@@ -951,7 +1056,14 @@ vrtc_data_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *val)
 		 */
 		if (offset == RTC_CENTURY && !rtc_halted(vrtc)) {
 			curtime = rtc_to_secs(vrtc);
-			error = vrtc_time_update(vrtc, curtime, sbinuptime());
+			if (vrtc->det_enabled) {
+				error = vrtc_time_update(vrtc, curtime,
+				    (vrtc->det_vtsc /
+				    VRTC_DET_TSC_FREQ) * SBT_1S);
+			} else {
+				error = vrtc_time_update(vrtc, curtime,
+				    sbinuptime());
+			}
 			KASSERT(!error, ("vrtc_time_update error %d", error));
 			if (curtime == VRTC_BROKEN_TIME && rtc_flag_broken_time)
 				error = -1;
@@ -976,6 +1088,81 @@ vrtc_reset(struct vrtc *vrtc)
 	VRTC_UNLOCK(vrtc);
 }
 
+void
+vrtc_update_det_tsc(struct vrtc *vrtc, uint64_t vtsc)
+{
+
+	vrtc->det_vtsc = vtsc;
+	vrtc->det_enabled = true;
+}
+
+bool
+vrtc_det_timer_check(struct vrtc *vrtc, uint64_t vtsc)
+{
+	sbintime_t basetime;
+	time_t rtctime;
+	int error __diagused;
+
+	vrtc->det_vtsc = vtsc;
+	vrtc->det_enabled = true;
+
+	if (vrtc->det_timer_target == 0 || vrtc->det_timer_period == 0)
+		return (false);
+
+	if (vtsc < vrtc->det_timer_target)
+		return (false);
+
+	VRTC_LOCK(vrtc);
+
+	/* Fire periodic interrupt if enabled */
+	if (pintr_enabled(vrtc))
+		vrtc_set_reg_c(vrtc, vrtc->rtcdev.reg_c | RTCIR_PERIOD);
+
+	/* Fire alarm/update-ended interrupts if enabled */
+	if (aintr_enabled(vrtc) || uintr_enabled(vrtc)) {
+		rtctime = vrtc_curtime(vrtc, &basetime);
+		error = vrtc_time_update(vrtc, rtctime, basetime);
+		KASSERT(error == 0, ("%s: vrtc_time_update error %d",
+		    __func__, error));
+	}
+
+	while (vrtc->det_timer_target <= vtsc)
+		vrtc->det_timer_target += vrtc->det_timer_period;
+
+	VRTC_UNLOCK(vrtc);
+
+	return (true);
+}
+
+/*
+ * dhyve: Return the deterministic RTC timer target.
+ * Returns 0 if the timer is not armed.
+ */
+uint64_t
+vrtc_det_timer_target(struct vrtc *vrtc)
+{
+
+	if (vrtc->det_timer_target == 0 || vrtc->det_timer_period == 0)
+		return (0);
+	return (vrtc->det_timer_target);
+}
+
+void
+vrtc_det_timer_state(struct vrtc *vrtc, uint64_t *vtsc,
+    uint64_t *target, uint64_t *period, uint8_t *reg_a,
+    uint8_t *reg_b, uint8_t *reg_c)
+{
+
+	VRTC_LOCK(vrtc);
+	*vtsc = vrtc->det_vtsc;
+	*target = vrtc->det_timer_target;
+	*period = vrtc->det_timer_period;
+	*reg_a = vrtc->rtcdev.reg_a;
+	*reg_b = vrtc->rtcdev.reg_b;
+	*reg_c = vrtc->rtcdev.reg_c;
+	VRTC_UNLOCK(vrtc);
+}
+
 struct vrtc *
 vrtc_init(struct vm *vm)
 {
@@ -987,6 +1174,10 @@ vrtc_init(struct vm *vm)
 	vrtc->vm = vm;
 	mtx_init(&vrtc->mtx, "vrtc lock", NULL, MTX_DEF);
 	callout_init(&vrtc->callout, 1);
+
+	/* dhyve: deterministic mode off until first time update */
+	vrtc->det_enabled = false;
+	vrtc->det_vtsc = 0;
 
 	/* Allow dividers to keep time but disable everything else */
 	rtc = &vrtc->rtcdev;
@@ -1005,7 +1196,7 @@ vrtc_init(struct vm *vm)
 
 	VRTC_LOCK(vrtc);
 	vrtc->base_rtctime = VRTC_BROKEN_TIME;
-	vrtc_time_update(vrtc, curtime, sbinuptime());
+	vrtc_time_update(vrtc, curtime, 0);
 	secs_to_rtc(curtime, vrtc, 0);
 	VRTC_UNLOCK(vrtc);
 
@@ -1026,6 +1217,8 @@ int
 vrtc_snapshot(struct vrtc *vrtc, struct vm_snapshot_meta *meta)
 {
 	int ret;
+
+	ret = 0;
 
 	VRTC_LOCK(vrtc);
 
@@ -1053,6 +1246,10 @@ vrtc_snapshot(struct vrtc *vrtc, struct vm_snapshot_meta *meta)
 	SNAPSHOT_VAR_OR_LEAVE(vrtc->rtcdev.century, meta, ret, done);
 	SNAPSHOT_BUF_OR_LEAVE(vrtc->rtcdev.nvram2, sizeof(vrtc->rtcdev.nvram2),
 			      meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vrtc->det_enabled, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vrtc->det_vtsc, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vrtc->det_timer_target, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vrtc->det_timer_period, meta, ret, done);
 
 	vrtc_callout_reset(vrtc, vrtc_freq(vrtc));
 

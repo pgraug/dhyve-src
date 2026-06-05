@@ -46,6 +46,7 @@
 
 #include "acpi.h"
 #include "bootrom.h"
+#include "det_rand.h"
 #include "vmgenc.h"
 
 static uint64_t	vmgen_gpa;
@@ -62,12 +63,10 @@ vmgenc_init(struct vmctx *ctx)
 		errx(4, "%s: bootrom_alloc", __func__);
 
 	/*
-	 * It is basically harmless to always generate a random ID when
-	 * starting a VM.
+	 * Use dhyve's deterministic RNG so the VM Generation Counter contents
+	 * are reproducible across runs with the same seed.
 	 */
-	error = getentropy(region, sizeof(struct uuid));
-	if (error == -1)
-		err(4, "%s: getentropy", __func__);
+	det_rand_bytes(&det_rand_global, region, sizeof(uuid_t));
 
 	/* XXX When we have suspend/resume/rollback. */
 #if 0

@@ -47,5 +47,6 @@ int bootrom_alloc(struct vmctx *ctx, size_t len, int prot, int flags,
     char **region_out, uint64_t *gpa_out);
 bool bootrom_boot(void);
 int bootrom_loadrom(struct vmctx *ctx);
+void *bootrom_map_gpa(uint64_t gpa, size_t len);
 
 #endif

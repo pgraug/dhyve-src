@@ -30,8 +30,15 @@ SRCS=	\
 	ctl_nvme_all.c		\
 	ctl_scsi_all.c		\
 	ctl_util.c		\
+	det_state.c		\
+	det_timer.c		\
+	det_rand.c		\
+	director_runtime.c	\
+	dhyve_klog_drain.c	\
+	dhyve_log.c		\
 	hda_codec.c		\
 	iov.c			\
+	linux_loader.c		\
 	mem.c			\
 	mevent.c		\
 	net_backend_netmap.c	\
@@ -45,6 +52,7 @@ SRCS=	\
 	pci_hostbridge.c	\
 	pci_irq.c		\
 	pci_nvme.c		\
+	pmem_image.c		\
 	pci_uart.c		\
 	pci_virtio_9p.c		\
 	pci_virtio_block.c	\
@@ -64,12 +72,15 @@ SRCS=	\
 	tpm_intf_crb.c		\
 	tpm_ppi_qemu.c		\
 	uart_backend.c		\
+	uart_backend_det.c	\
 	uart_emul.c		\
 	usb_emul.c		\
 	usb_mouse.c		\
 	virtio.c		\
+	vmcall.c		\
 	vmexit.c		\
-	vmgenc.c
+	vmgenc.c		\
+	vtime.c
 
 .if ${MK_BHYVE_SNAPSHOT} != "no"
 SRCS+=	snapshot.c
@@ -93,6 +104,7 @@ SUBDIR+= gdb
 
 CFLAGS+=-I${.CURDIR}		\
 	-I${.CURDIR}/../../contrib/lib9p \
+	-I${SRCTOP}/lib/libvmmapi	\
 	-I${SRCTOP}/sys
 
 LIBADD+= vmmapi md nv pthread z util sbuf cam 9p

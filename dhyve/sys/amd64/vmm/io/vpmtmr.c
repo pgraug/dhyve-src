@@ -30,9 +30,11 @@
 #include "opt_bhyve_snapshot.h"
 
 #include <sys/param.h>
+#include <sys/lock.h>
 #include <sys/queue.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/systm.h>
 
 #include <machine/vmm.h>
@@ -49,13 +51,24 @@
 
 #define PMTMR_FREQ	3579545  /* 3.579545MHz */
 
+/*
+ * dhyve: deterministic PM timer timebase.
+ */
+#define	VPMTMR_DET_TSC_FREQ	2000000000ULL
+
 struct vpmtmr {
+	struct mtx	mtx;
+	bool		det_enabled;
+	uint64_t	det_vtsc;
 	sbintime_t	freq_sbt;
 	sbintime_t	baseuptime;
 	uint32_t	baseval;
 };
 
 static MALLOC_DEFINE(M_VPMTMR, "vpmtmr", "bhyve virtual acpi timer");
+
+#define	VPMTMR_LOCK(vpmtmr)		mtx_lock_spin(&((vpmtmr)->mtx))
+#define	VPMTMR_UNLOCK(vpmtmr)		mtx_unlock_spin(&((vpmtmr)->mtx))
 
 struct vpmtmr *
 vpmtmr_init(struct vm *vm)
@@ -64,6 +77,7 @@ vpmtmr_init(struct vm *vm)
 	struct bintime bt;
 
 	vpmtmr = malloc(sizeof(struct vpmtmr), M_VPMTMR, M_WAITOK | M_ZERO);
+	mtx_init(&vpmtmr->mtx, "vpmtmr", NULL, MTX_SPIN);
 	vpmtmr->baseuptime = sbinuptime();
 	vpmtmr->baseval = 0;
 
@@ -77,29 +91,58 @@ void
 vpmtmr_cleanup(struct vpmtmr *vpmtmr)
 {
 
+	mtx_destroy(&vpmtmr->mtx);
 	free(vpmtmr, M_VPMTMR);
+}
+
+void
+vpmtmr_set_det_timer(struct vpmtmr *vpmtmr, bool enable)
+{
+
+	VPMTMR_LOCK(vpmtmr);
+	vpmtmr->det_enabled = enable;
+	vpmtmr->det_vtsc = 0;
+	VPMTMR_UNLOCK(vpmtmr);
+}
+
+void
+vpmtmr_update_det_tsc(struct vpmtmr *vpmtmr, uint64_t vtsc)
+{
+
+	VPMTMR_LOCK(vpmtmr);
+	vpmtmr->det_vtsc = vtsc;
+	VPMTMR_UNLOCK(vpmtmr);
 }
 
 int
 vpmtmr_handler(struct vm *vm, bool in, int port, int bytes, uint32_t *val)
 {
 	struct vpmtmr *vpmtmr;
+	uint64_t ticks;
 	sbintime_t now, delta;
 
 	if (!in || bytes != 4)
 		return (-1);
 
 	vpmtmr = vm_pmtmr(vm);
+	VPMTMR_LOCK(vpmtmr);
 
-	/*
-	 * No locking needed because 'baseuptime' and 'baseval' are
-	 * written only during initialization.
-	 */
-	now = sbinuptime();
-	delta = now - vpmtmr->baseuptime;
-	KASSERT(delta >= 0, ("vpmtmr_handler: uptime went backwards: "
-	    "%#lx to %#lx", vpmtmr->baseuptime, now));
-	*val = vpmtmr->baseval + delta / vpmtmr->freq_sbt;
+	if (vpmtmr->det_enabled) {
+		ticks = (vpmtmr->det_vtsc * PMTMR_FREQ) /
+		    VPMTMR_DET_TSC_FREQ;
+		*val = vpmtmr->baseval + (uint32_t)ticks;
+	} else {
+		/*
+		 * No locking needed because 'baseuptime' and 'baseval' are
+		 * written only during initialization.
+		 */
+		now = sbinuptime();
+		delta = now - vpmtmr->baseuptime;
+		KASSERT(delta >= 0, ("vpmtmr_handler: uptime went backwards: "
+		    "%#lx to %#lx", vpmtmr->baseuptime, now));
+		*val = vpmtmr->baseval + delta / vpmtmr->freq_sbt;
+	}
+	VPMTMR_UNLOCK(vpmtmr);
 
 	return (0);
 }
@@ -110,6 +153,10 @@ vpmtmr_snapshot(struct vpmtmr *vpmtmr, struct vm_snapshot_meta *meta)
 {
 	int ret;
 
+	ret = 0;
+
+	SNAPSHOT_VAR_OR_LEAVE(vpmtmr->det_enabled, meta, ret, done);
+	SNAPSHOT_VAR_OR_LEAVE(vpmtmr->det_vtsc, meta, ret, done);
 	SNAPSHOT_VAR_OR_LEAVE(vpmtmr->baseval, meta, ret, done);
 
 done:

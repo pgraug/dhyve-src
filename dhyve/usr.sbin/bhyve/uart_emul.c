@@ -41,6 +41,8 @@
 #include <string.h>
 #include <pthread.h>
 
+#include "config.h"
+#include "dhyve_log.h"
 #include "uart_backend.h"
 #include "uart_emul.h"
 
@@ -96,6 +98,7 @@ struct uart_ns16550_softc {
 	uint8_t dlh;		/* Baudrate divisor latch MSB */
 
 	bool	thre_int_pending;	/* THRE interrupt pending */
+	bool	det_thre_suppressed;	/* suppress deterministic THRE */
 
 	void	*arg;
 	uart_intr_func_t intr_assert;
@@ -133,6 +136,13 @@ modem_status(uint8_t mcr)
 	return (msr);
 }
 
+static bool
+uart_thre_irq_enabled(struct uart_ns16550_softc *sc __unused)
+{
+
+	return (true);
+}
+
 /*
  * The IIR returns a prioritized interrupt reason:
  * - receive data available
@@ -144,13 +154,13 @@ modem_status(uint8_t mcr)
 static int
 uart_intr_reason(struct uart_ns16550_softc *sc)
 {
-
 	if ((sc->lsr & LSR_OE) != 0 && (sc->ier & IER_ERLS) != 0)
 		return (IIR_RLS);
 	else if (uart_rxfifo_numchars(sc->backend) > 0 &&
 	    (sc->ier & IER_ERXRDY) != 0)
 		return (IIR_RXTOUT);
-	else if (sc->thre_int_pending && (sc->ier & IER_ETXRDY) != 0)
+	else if (sc->thre_int_pending && (sc->ier & IER_ETXRDY) != 0 &&
+	    uart_thre_irq_enabled(sc))
 		return (IIR_TXRDY);
 	else if ((sc->msr & MSR_DELTA_MASK) != 0 && (sc->ier & IER_EMSC) != 0)
 		return (IIR_MLSC);
@@ -356,6 +366,8 @@ uart_ns16550_read(struct uart_ns16550_softc *sc, int offset)
 	switch (offset) {
 	case REG_DATA:
 		reg = uart_rxfifo_getchar(sc->backend);
+		if (reg == (uint8_t)-1)
+			reg = 0;
 		break;
 	case REG_IER:
 		reg = sc->ier;
@@ -444,6 +456,7 @@ uart_ns16550_init(uart_intr_func_t intr_assert, uart_intr_func_t intr_deassert,
 	sc->intr_assert = intr_assert;
 	sc->intr_deassert = intr_deassert;
 	sc->backend = uart_init();
+	sc->det_thre_suppressed = false;
 
 	uart_reset(sc);
 
@@ -453,7 +466,15 @@ uart_ns16550_init(uart_intr_func_t intr_assert, uart_intr_func_t intr_deassert,
 int
 uart_ns16550_tty_open(struct uart_ns16550_softc *sc, const char *device)
 {
-	return (uart_tty_open(sc->backend, device, uart_drain, sc));
+	int error;
+
+	error = uart_tty_open(sc->backend, device, uart_drain, sc);
+	if (error == 0) {
+		sc->det_thre_suppressed =
+		    uart_backend_is_deterministic(sc->backend);
+	}
+
+	return (error);
 }
 
 #ifdef BHYVE_SNAPSHOT

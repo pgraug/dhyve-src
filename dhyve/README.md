@@ -2,6 +2,17 @@ FreeBSD Source:
 ---------------
 This is the top level of the FreeBSD source directory.
 
+dhyve Notes:
+------------
+This fork contains `dhyve`, a deterministic variant of `bhyve` used with
+the `dhv` tooling and the Alpine guest artifacts from `../dhyve-guest`.
+
+The current Alpine guest boot path uses read-only PMEM-backed XFS images:
+
+- `alpine-base.xfs.img` is exposed to the guest as `/dev/pmem0`
+- the optional per-test `*.xfs.img` is exposed as `/dev/pmem1`
+- guest init mounts both read-only and layers a tmpfs-backed overlay on top
+
 FreeBSD is an operating system used to power modern servers, desktops, and embedded platforms.
 A large community has continually developed it for more than thirty years.
 Its advanced networking, security, and storage features have made FreeBSD the platform of choice for many of the busiest web sites and most pervasive embedded networking and storage devices.

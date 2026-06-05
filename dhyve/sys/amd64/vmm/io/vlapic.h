@@ -109,6 +109,13 @@ void vlapic_dcr_write_handler(struct vlapic *vlapic);
 void vlapic_lvt_write_handler(struct vlapic *vlapic, uint32_t offset);
 void vlapic_self_ipi_handler(struct vlapic *vlapic, uint64_t val);
 
+bool vlapic_det_timer_check(struct vlapic *vlapic, uint64_t branch_count,
+	uint64_t vtsc);
+void vlapic_set_det_timer(struct vlapic *vlapic, bool enable);
+void vlapic_det_timer_state(struct vlapic *vlapic, uint64_t *vtsc,
+	uint64_t *base_tsc, uint64_t *target, uint64_t *period_ticks,
+	uint64_t *target_ticks, uint64_t *divisor, bool *enabled);
+
 #ifdef BHYVE_SNAPSHOT
 int vlapic_snapshot(struct vm *vm, struct vm_snapshot_meta *meta);
 #endif

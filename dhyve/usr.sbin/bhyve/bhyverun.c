@@ -61,6 +61,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <pthread_np.h>
+#include <signal.h>
 #include <sysexits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -79,6 +80,7 @@
 #include "bootrom.h"
 #include "config.h"
 #include "debug.h"
+#include "director_runtime.h"
 #ifdef BHYVE_GDB
 #include "gdb.h"
 #endif
@@ -95,6 +97,13 @@
 #include "tpm_device.h"
 #include "vmgenc.h"
 #include "vmexit.h"
+#include "vtime.h"
+#include "det_state.h"
+#include "det_timer.h"
+#include "dhyve_log.h"
+#include "dhyve_klog_drain.h"
+#include "linux_loader.h"
+#include "pmem_image.h"
 
 #define MB		(1024UL * 1024)
 #define GB		(1024UL * MB)
@@ -110,12 +119,33 @@ char *restore_file;
 
 static const int BSP = 0;
 
+uint64_t
+bhyve_devmem_maxaddr(void)
+{
+
+	return (pmem_images_max_gpa());
+}
+
 static cpuset_t cpumask;
 
 static struct vm_mem_domain guest_domains[VM_MAXMEMDOM];
 static int guest_ndomains = 0;
 
 static void vm_loop(struct vmctx *ctx, struct vcpu *vcpu);
+
+/*
+ * dhyve: Flag set by SIGTERM handler to indicate the process was
+ * killed by an external timeout.  Checked in the VM loop to emit
+ * a deterministic TIMEOUT log line before exiting.
+ */
+static volatile sig_atomic_t sigterm_received;
+
+static void
+sigterm_handler(int sig __unused)
+{
+
+	sigterm_received = 1;
+}
 
 static struct vcpu_info {
 	struct vmctx	*ctx;
@@ -184,6 +214,35 @@ parse_int_value(const char *key, const char *value, int minval, int maxval)
 	    lval > maxval)
 		errx(4, "Invalid value for %s: '%s'", key, value);
 	return (lval);
+}
+
+static uint32_t
+parse_u32_value(const char *key, const char *value)
+{
+	char *cp;
+	unsigned long lval;
+
+	errno = 0;
+	lval = strtoul(value, &cp, 0);
+	if (errno != 0 || *cp != '\0' || cp == value || lval > UINT32_MAX)
+		errx(EX_USAGE, "Invalid value for %s: '%s'", key, value);
+	return ((uint32_t)lval);
+}
+
+static void
+bhyve_init_logging(void)
+{
+	uint32_t mask;
+	const char *value;
+
+	value = get_config_value("dhyve.log_mask");
+	if (value != NULL)
+		mask = parse_u32_value("dhyve.log_mask", value);
+	else
+		mask = DHYVE_LOG_ALL;
+
+	if (dhyve_log_init(NULL, mask) != 0)
+		errx(EX_OSERR, "Failed to initialize dhyve logging");
 }
 
 int
@@ -347,12 +406,21 @@ calc_topology(void)
 
 	if (explicit_cpus) {
 		if (guest_ncpus != (int)ncpus)
-			errx(4, "Topology (%d sockets, %d cores, %d threads) "
-			    "does not match %d vCPUs",
-			    cpu_sockets, cpu_cores, cpu_threads,
-			    guest_ncpus);
+		errx(4, "Topology (%d sockets, %d cores, %d threads) "
+		    "does not match %d vCPUs",
+		    cpu_sockets, cpu_cores, cpu_threads,
+		    guest_ncpus);
 	} else
 		guest_ncpus = ncpus;
+
+	/*
+	 * Deterministic mode requires exactly 1 vCPU to eliminate
+	 * concurrency non-determinism.
+	 */
+	if (guest_ncpus > 1) {
+		errx(EX_USAGE, "Deterministic mode requires exactly "
+		    "1 vCPU, got %d", guest_ncpus);
+	}
 }
 
 int
@@ -534,6 +602,8 @@ fbsdrun_virtio_msix(void)
 struct vcpu *
 fbsdrun_vcpu(int vcpuid)
 {
+	if (vcpuid < 0 || vcpuid >= guest_ncpus)
+		return (NULL);
 	return (vcpu_info[vcpuid].vcpu);
 }
 
@@ -550,6 +620,14 @@ fbsdrun_start_thread(void *param)
 	if (vcpumap[vi->vcpuid] != NULL) {
 		error = pthread_setaffinity_np(pthread_self(),
 		    sizeof(cpuset_t), vcpumap[vi->vcpuid]);
+		assert(error == 0);
+	} else {
+		cpuset_t set;
+
+		CPU_ZERO(&set);
+		CPU_SET(0, &set);
+		error = pthread_setaffinity_np(pthread_self(),
+		    sizeof(set), &set);
 		assert(error == 0);
 	}
 
@@ -580,9 +658,23 @@ fbsdrun_addcpu(int vcpuid)
 
 	CPU_SET_ATOMIC(vcpuid, &cpumask);
 
-	error = vm_suspend_cpu(vi->vcpu);
-	assert(error == 0);
-
+	#ifdef BHYVE_SNAPSHOT
+	if (restore_file != NULL) {
+		error = vm_suspend_cpu(vi->vcpu);
+		assert(error == 0);
+	}
+	else
+	#endif
+	/*
+	 * Start APs suspended so the BSP can release them later, but let the
+	 * BSP begin unsuspended. Suspending the BSP here races with the later
+	 * vm_resume_cpu(bsp) and can produce a host-side DEBUG exit before the
+	 * guest executes its first real instruction.
+	 */
+	if (vcpuid != BSP) {
+		error = vm_suspend_cpu(vi->vcpu);
+		assert(error == 0);
+	}
 	error = pthread_create(&thr, NULL, fbsdrun_start_thread, vi);
 	assert(error == 0);
 }
@@ -620,6 +712,12 @@ fbsdrun_suspendcpu(int vcpuid)
 	return (vm_suspend_cpu(vcpu_info[vcpuid].vcpu));
 }
 
+int
+fbsdrun_resumecpu(int vcpuid)
+{
+	return (vm_resume_cpu(vcpu_info[vcpuid].vcpu));
+}
+
 static void
 vm_loop(struct vmctx *ctx, struct vcpu *vcpu)
 {
@@ -628,6 +726,8 @@ vm_loop(struct vmctx *ctx, struct vcpu *vcpu)
 	int error, rc;
 	enum vm_exitcode exitcode;
 	cpuset_t active_cpus, dmask;
+	uint64_t regs_hash, mem_hash, devices_hash;
+	struct det_timer_state timer_state;
 
 	error = vm_active_cpus(ctx, &active_cpus);
 	assert(CPU_ISSET(vcpu_id(vcpu), &active_cpus));
@@ -636,12 +736,191 @@ vm_loop(struct vmctx *ctx, struct vcpu *vcpu)
 	vmrun.cpuset = &dmask;
 	vmrun.cpusetsize = sizeof(dmask);
 
+	regs_hash = 0;
+	mem_hash = 0;
+	devices_hash = 0;
+	bzero(&timer_state, sizeof(timer_state));
+
+	uint64_t vtime_last_logged_ns = 0;
+	uint64_t vtime_last_logged_branches = 0;
+
+	uint64_t max_branches = 0;
+	const char *max_branches_str =
+	    get_config_value("deterministic.max_branches");
+	if (max_branches_str != NULL) {
+		max_branches = strtoull(max_branches_str, NULL, 10);
+	}
+
+	/*
+	 * dhyve: Arm the exact branch-count fence before entering the run loop.
+	 */
+	if (max_branches > 0) {
+		int fence_err = vm_det_fence_arm(vcpu, max_branches);
+		if (fence_err != 0) {
+			dhyve_log_det(DHYVE_LOG_VMEXIT,
+			    "WARNING: vm_det_fence_arm(target=%lu) failed "
+			    "ret=%d errno=%d, falling back to polling",
+			    max_branches, fence_err, errno);
+			max_branches = 0;
+		} else {
+			dhyve_log_det(DHYVE_LOG_VMEXIT,
+			    "fence armed at target=%lu", max_branches);
+		}
+	}
+
 	while (1) {
 		error = vm_run(vcpu, &vmrun);
 		if (error != 0)
 			break;
 
 		exitcode = vme.exitcode;
+		vtime_sync(&vtime_global, vme.branch_count_total,
+		    vme.vtime_ns_total, vme.vtsc_total);
+
+		/*
+		 * dhyve: Check termination conditions before handling the exit.
+		 */
+		if (sigterm_received) {
+			dhyve_log_det(DHYVE_LOG_VMEXIT,
+			    "TIMEOUT (SIGTERM received, branch_count=%lu"
+			    " branch_count_total=%lu exitcode=%u)",
+			    vtime_get_branch_count(&vtime_global),
+			    vme.branch_count_total,
+			    (unsigned)exitcode);
+			exit(0);
+		}
+
+		if (exitcode == VM_EXITCODE_BOGUS ||
+		    exitcode == VM_EXITCODE_REQIDLE) {
+			dhyve_klog_drain_sync();
+		}
+
+		if (exitcode == VM_EXITCODE_BOGUS ||
+		    exitcode == VM_EXITCODE_REQIDLE) {
+			rc = (*vmexit_handlers[exitcode])(ctx, vcpu, &vmrun);
+			assert(rc == VMEXIT_CONTINUE);
+			continue;
+		}
+
+		/*
+		 * dhyve: Synchronously drain kernel log entries before
+		 * emitting any userspace [det_counter] lines.  This
+		 * ensures klog entries and userspace log lines never
+		 * interleave non-deterministically.
+		 */
+		dhyve_klog_drain_sync();
+
+		/*
+		 * dhyve: Log virtual time advance for deterministic exits only.
+		 */
+		{
+			uint64_t cur_ns, cur_br;
+
+			cur_ns = vtime_get_ns(&vtime_global);
+			cur_br = vtime_get_branch_count(&vtime_global);
+			if (cur_br > vtime_last_logged_branches) {
+				DHYVE_LOG_VTIME_ADVANCE(
+				    vtime_last_logged_ns, cur_ns,
+				    cur_br - vtime_last_logged_branches);
+				vtime_last_logged_ns = cur_ns;
+				vtime_last_logged_branches = cur_br;
+			}
+		}
+
+		if (exitcode == VM_EXITCODE_DET_FENCE && det_state_enabled()) {
+			dhyve_log_det(DHYVE_LOG_DEBUG,
+			    "FINAL_CAPTURE det_fence branch_count=%lu",
+			    vtime_get_branch_count(&vtime_global));
+			error = det_timer_capture_state(ctx, &timer_state);
+			if (error != 0) {
+				dhyve_log_det(DHYVE_LOG_STATE,
+				    "FENCE_TIMER error=%d errno=%d", error, errno);
+			} else {
+				error = det_timer_write_state_file(
+				    det_state_timers_fd(),
+				    vtime_get_branch_count(&vtime_global), &timer_state);
+				if (error != 0)
+					dhyve_log_det(DHYVE_LOG_STATE,
+					    "FENCE_TIMER_FILE error=%d errno=%d",
+					    error, errno);
+				dhyve_log_det(DHYVE_LOG_STATE,
+				    "FENCE_TIMER vlapic enabled=%d vtsc=%#lx base=%#lx target=%#lx period=%#lx target_ticks=%#lx div=%#lx ccr=%#x icr=%#x dcr=%#x",
+				    timer_state.vlapic_det_enabled,
+				    timer_state.vlapic_det_vtsc,
+				    timer_state.vlapic_det_base_tsc,
+				    timer_state.vlapic_det_target,
+				    timer_state.vlapic_det_period_ticks,
+				    timer_state.vlapic_det_target_ticks,
+				    timer_state.vlapic_det_divisor,
+				    timer_state.vlapic_ccr,
+				    timer_state.vlapic_icr_timer,
+				    timer_state.vlapic_dcr_timer);
+				dhyve_log_det(DHYVE_LOG_STATE,
+				    "FENCE_TIMER pit enabled=%d vtsc=%#lx target=%#lx period=%#lx target_ticks=%#lx mode=%d initial=%#x",
+				    timer_state.vatpit_det_enabled,
+				    timer_state.vatpit_det_vtsc,
+				    timer_state.vatpit_det_target,
+				    timer_state.vatpit_det_period_ticks,
+				    timer_state.vatpit_det_target_ticks,
+				    timer_state.vatpit_det_mode,
+				    timer_state.vatpit_initial);
+				dhyve_log_det(DHYVE_LOG_STATE,
+				    "FENCE_TIMER hpet enabled=%d vtsc=%#lx base=%#lx config=%#lx isr=%#lx t0=%#lx p0=%#lx t1=%#lx p1=%#lx t2=%#lx p2=%#lx t3=%#lx p3=%#lx",
+				    timer_state.vhpet_det_enabled,
+				    timer_state.vhpet_det_vtsc,
+				    timer_state.vhpet_det_countbase_tsc,
+				    timer_state.vhpet_config,
+				    timer_state.vhpet_isr,
+				    timer_state.vhpet_timer_target[0],
+				    timer_state.vhpet_timer_period[0],
+				    timer_state.vhpet_timer_target[1],
+				    timer_state.vhpet_timer_period[1],
+				    timer_state.vhpet_timer_target[2],
+				    timer_state.vhpet_timer_period[2],
+				    timer_state.vhpet_timer_target[3],
+				    timer_state.vhpet_timer_period[3]);
+				dhyve_log_det(DHYVE_LOG_STATE,
+				    "FENCE_TIMER rtc enabled=%d vtsc=%#lx target=%#lx period=%#lx rega=%#x regb=%#x regc=%#x",
+				    timer_state.vrtc_det_enabled,
+				    timer_state.vrtc_det_vtsc,
+				    timer_state.vrtc_det_target,
+				    timer_state.vrtc_det_period,
+				    timer_state.vrtc_reg_a,
+				    timer_state.vrtc_reg_b,
+				    timer_state.vrtc_reg_c);
+			}
+			error = det_state_capture_final(ctx, vcpu,
+			    vtime_get_branch_count(&vtime_global),
+			    vtime_get_ns(&vtime_global), &regs_hash,
+			    &mem_hash, &devices_hash);
+			if (error != 0) {
+				EPRINTLN("final state capture failed: %s",
+				    strerror(errno));
+				exit(4);
+			}
+		}
+
+		DHYVE_LOG_VMEXIT_REASON(exitcode, vme.rip);
+		if (exitcode == VM_EXITCODE_DET_FENCE && det_state_enabled()) {
+			dhyve_log_state_hash("final_regs", regs_hash);
+			dhyve_log_state_hash("final_mem", mem_hash);
+			dhyve_log_state_hash("final_devices", devices_hash);
+			if (det_state_device_capture_empty()) {
+				dhyve_log_det(DHYVE_LOG_STATE,
+				    "DEVICE_CAPTURE empty detail=%s",
+				    det_state_device_capture_diag() != NULL ?
+				    det_state_device_capture_diag() : "none");
+			}
+		}
+
+		/* dhyve: Log port info for INOUT exits */
+		if (exitcode == VM_EXITCODE_INOUT)
+			dhyve_log_det(DHYVE_LOG_VMEXIT,
+			    "  INOUT port=%#x %s bytes=%d",
+			    vme.u.inout.port,
+			    vme.u.inout.in ? "in" : "out",
+			    vme.u.inout.bytes);
+
 		if (exitcode >= VM_EXITCODE_MAX ||
 		    vmexit_handlers[exitcode] == NULL) {
 			warnx("vm_loop: unexpected exitcode 0x%x", exitcode);
@@ -653,10 +932,106 @@ vm_loop(struct vmctx *ctx, struct vcpu *vcpu)
 		switch (rc) {
 		case VMEXIT_CONTINUE:
 			break;
+		case VMEXIT_HALT:
+			if (det_state_enabled()) {
+				dhyve_log_det(DHYVE_LOG_DEBUG,
+				    "FINAL_CAPTURE halt branch_count=%lu",
+				    vtime_get_branch_count(&vtime_global));
+				error = det_state_capture_final(ctx, vcpu,
+				    vtime_get_branch_count(&vtime_global),
+				    vtime_get_ns(&vtime_global), &regs_hash,
+				    &mem_hash, &devices_hash);
+				if (error != 0) {
+					EPRINTLN("final state capture failed: %s",
+					    strerror(errno));
+					exit(4);
+				}
+				dhyve_log_state_hash("final_regs", regs_hash);
+				dhyve_log_state_hash("final_mem", mem_hash);
+				dhyve_log_state_hash("final_devices", devices_hash);
+				if (det_state_device_capture_empty()) {
+					dhyve_log_det(DHYVE_LOG_STATE,
+					    "DEVICE_CAPTURE empty detail=%s",
+					    det_state_device_capture_diag() != NULL ?
+					    det_state_device_capture_diag() : "none");
+				}
+			}
+			exit(0);
+		case VMEXIT_DET_FENCE:
+			if (director_runtime_enabled()) {
+			if (director_runtime_record_stop(DIRECTOR_STOP_FENCE,
+			    vcpu_id(vcpu), &vme, 0, 0, 0, 0) != 0)
+					exit(4);
+			#ifdef BHYVE_SNAPSHOT
+				checkpoint_cpu_suspend(vcpu_id(vcpu));
+			#endif
+				rc = director_runtime_handle_stop();
+			#ifdef BHYVE_SNAPSHOT
+				checkpoint_cpu_resume(vcpu_id(vcpu));
+			#endif
+				switch (rc) {
+				case VMEXIT_CONTINUE:
+					break;
+				case VMEXIT_HALT:
+					exit(0);
+				default:
+					exit(4);
+				}
+				break;
+			}
+			dhyve_log_det(DHYVE_LOG_VMEXIT,
+			    "fence fired at branch_count=%lu, exiting",
+			    vtime_get_branch_count(&vtime_global));
+			exit(0);
+		case VMEXIT_DIRECTOR_STOP:
+		#ifdef BHYVE_SNAPSHOT
+			checkpoint_cpu_suspend(vcpu_id(vcpu));
+		#endif
+			rc = director_runtime_handle_stop();
+		#ifdef BHYVE_SNAPSHOT
+			checkpoint_cpu_resume(vcpu_id(vcpu));
+		#endif
+			switch (rc) {
+			case VMEXIT_CONTINUE:
+				break;
+			case VMEXIT_HALT:
+				exit(0);
+			default:
+				exit(4);
+			}
+			break;
 		case VMEXIT_ABORT:
 			abort();
 		default:
 			exit(4);
+		}
+
+		/*
+		 * dhyve: Handle synchronous log pattern stops recorded
+		 * during exit handling (e.g. UART I/O).
+		 */
+		if (director_runtime_log_pattern_matched()) {
+			enum director_stop_kind kind =
+			    director_runtime_get_log_pattern_kind();
+			director_runtime_clear_log_pattern();
+			if (director_runtime_record_stop(kind,
+			    vcpu_id(vcpu), &vme, 0, 0, 0, 0) != 0)
+				exit(4);
+			#ifdef BHYVE_SNAPSHOT
+			checkpoint_cpu_suspend(vcpu_id(vcpu));
+			#endif
+			rc = director_runtime_handle_stop();
+			#ifdef BHYVE_SNAPSHOT
+			checkpoint_cpu_resume(vcpu_id(vcpu));
+			#endif
+			switch (rc) {
+			case VMEXIT_CONTINUE:
+				break;
+			case VMEXIT_HALT:
+				exit(0);
+			default:
+				exit(4);
+			}
 		}
 	}
 	EPRINTLN("vm_run error %d, errno %d", error, errno);
@@ -691,6 +1066,13 @@ do_open(const char *vmname)
 	bool romboot;
 
 	romboot = bootrom_boot();
+
+	/*
+	 * Linux direct boot is functionally similar to bootrom boot:
+	 * we set up the guest CPU state ourselves.
+	 */
+	if (linux_boot())
+		romboot = true;
 
 	/*
 	 * If we don't have a boot ROM, the guest context must have been
@@ -836,6 +1218,8 @@ main(int argc, char *argv[])
 		exit(1);
 	}
 
+	bhyve_init_logging();
+
 	calc_topology();
 	build_vcpumaps();
 
@@ -897,6 +1281,11 @@ main(int argc, char *argv[])
 	set_vcpu_affinities();
 	init_mem(guest_ncpus);
 	init_bootrom(ctx);
+	error = pmem_images_init(ctx);
+	if (error != 0) {
+		fprintf(stderr, "Unable to initialize pmem images (%d)\n", error);
+		exit(4);
+	}
 	if (bhyve_init_platform(ctx, bsp) != 0)
 		exit(4);
 
@@ -991,6 +1380,13 @@ main(int argc, char *argv[])
 		errx(EX_OSERR, "Failed to start checkpoint thread");
 #endif
 
+	if (det_state_init() != 0)
+		err(EX_OSERR, "det_state_init");
+	atexit(det_state_cleanup);
+	if (director_runtime_init() != 0)
+		errx(EX_OSERR, "director_runtime_init");
+	atexit(director_runtime_cleanup);
+
 #ifndef WITHOUT_CAPSICUM
 	caph_cache_catpages();
 
@@ -1011,7 +1407,29 @@ main(int argc, char *argv[])
 			vm_resume_cpu(vcpu_info[vcpuid].vcpu);
 	} else
 #endif
+	{
+		/*
+		 * dhyve: Install SIGTERM handler so we can log a
+		 * deterministic TIMEOUT marker when killed by the
+		 * test harness timeout.
+		 */
+		struct sigaction sa;
+		sa.sa_handler = sigterm_handler;
+		sa.sa_flags = 0;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGTERM, &sa, NULL);
+
+		/*
+		 * Initialize klog draining in deterministic mode.
+		 * This must happen before vCPU resume so we capture
+		 * all kernel log entries from the start.
+		 */
+		if (dhyve_klog_drain_start(ctx) != 0)
+			EPRINTLN("Warning: failed to start klog drain");
+		atexit(dhyve_klog_drain_stop);
+
 		vm_resume_cpu(bsp);
+	}
 
 	/*
 	 * Head off to the main event dispatch loop

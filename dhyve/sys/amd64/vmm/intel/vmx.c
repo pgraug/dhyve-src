@@ -37,9 +37,12 @@
 #include <sys/malloc.h>
 #include <sys/pcpu.h>
 #include <sys/proc.h>
+#include <sys/sched.h>
 #include <sys/reg.h>
 #include <sys/smr.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/types.h>
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -52,6 +55,11 @@
 #include <machine/smp.h>
 #include <machine/specialreg.h>
 #include <machine/vmparam.h>
+
+#include <x86/apicreg.h>
+#include <x86/apicvar.h>
+#include <x86/clock.h>
+#include <x86/x86_var.h>
 
 #include <machine/vmm.h>
 #include <machine/vmm_dev.h>
@@ -66,16 +74,40 @@
 #include "vmm_ioport.h"
 #include "vmm_stat.h"
 #include "vatpic.h"
+#include "vatpit.h"
+#include "vpmtmr.h"
+#include "vioapic.h"
 #include "vlapic.h"
 #include "vlapic_priv.h"
+#include "vrtc.h"
+#include "vhpet.h"
 
 #include "ept.h"
 #include "vmx_cpufunc.h"
 #include "vmx.h"
+#include "vmx_det.h"
 #include "vmx_msr.h"
 #include "x86.h"
 #include "vmx_controls.h"
 #include "io/ppt.h"
+
+#include <dev/ic/ns16550.h>
+
+#include "dhyve_klog.h"
+
+static uint64_t
+vmx_pmc_mask(void)
+{
+	/*
+	 * The VMCS MSR-store path for IA32_PMC0 on the test host exposes
+	 * only the low 32 bits consistently.  Normalize all saved/armed PMC
+	 * values to that width so countdown and free-running deltas use the
+	 * same representation on both sides of a VM exit.
+	 */
+	return (UINT32_MAX);
+}
+
+static struct vmx_vcpu *vmx_active_fence_vcpu[MAXCPU];
 
 #define	PINBASED_CTLS_ONE_SETTING					\
 	(PINBASED_EXTINT_EXITING	|				\
@@ -190,28 +222,26 @@ static int cap_monitor_trap;
 SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, monitor_trap, CTLFLAG_RD,
     &cap_monitor_trap, 0, "Monitor trap flag");
 
+static int cap_rdpmc_exit;
+SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, rdpmc_exit, CTLFLAG_RD,
+    &cap_rdpmc_exit, 0, "RDPMC triggers a VM-exit");
+
 static int cap_invpcid;
 SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, invpcid, CTLFLAG_RD, &cap_invpcid,
     0, "Guests are allowed to use INVPCID");
+
+static int cap_rdrand_exit;
+SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, rdrand_exit, CTLFLAG_RD,
+    &cap_rdrand_exit, 0, "RDRAND triggers a VM-exit");
+
+static int cap_rdseed_exit;
+SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, rdseed_exit, CTLFLAG_RD,
+    &cap_rdseed_exit, 0, "RDSEED triggers a VM-exit");
 
 static int tpr_shadowing;
 SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, tpr_shadowing,
     CTLFLAG_RDTUN | CTLFLAG_NOFETCH,
     &tpr_shadowing, 0, "TPR shadowing support");
-
-static int virtual_interrupt_delivery;
-SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, virtual_interrupt_delivery,
-    CTLFLAG_RDTUN | CTLFLAG_NOFETCH,
-    &virtual_interrupt_delivery, 0, "APICv virtual interrupt delivery support");
-
-static int posted_interrupts;
-SYSCTL_INT(_hw_vmm_vmx_cap, OID_AUTO, posted_interrupts,
-    CTLFLAG_RDTUN | CTLFLAG_NOFETCH,
-    &posted_interrupts, 0, "APICv posted interrupt support");
-
-static int pirvec = -1;
-SYSCTL_INT(_hw_vmm_vmx, OID_AUTO, posted_interrupt_vector, CTLFLAG_RD,
-    &pirvec, 0, "APICv posted interrupt vector");
 
 static struct unrhdr *vpid_unr;
 static u_int vpid_alloc_failed;
@@ -316,7 +346,6 @@ SDT_PROBE_DEFINE4(vmm, vmx, exit, return,
 static int vmx_getdesc(void *vcpui, int reg, struct seg_desc *desc);
 static int vmx_getreg(void *vcpui, int reg, uint64_t *retval);
 static int vmxctx_setreg(struct vmxctx *vmxctx, int reg, uint64_t val);
-static void vmx_inject_pir(struct vlapic *vlapic);
 #ifdef BHYVE_SNAPSHOT
 static int vmx_restore_tsc(void *vcpui, uint64_t now);
 #endif
@@ -453,54 +482,6 @@ exit_reason_to_str(int reason)
 }
 #endif	/* KTR */
 
-static int
-vmx_allow_x2apic_msrs(struct vmx *vmx)
-{
-	int i, error;
-
-	error = 0;
-
-	/*
-	 * Allow readonly access to the following x2APIC MSRs from the guest.
-	 */
-	error += guest_msr_ro(vmx, MSR_APIC_ID);
-	error += guest_msr_ro(vmx, MSR_APIC_VERSION);
-	error += guest_msr_ro(vmx, MSR_APIC_LDR);
-	error += guest_msr_ro(vmx, MSR_APIC_SVR);
-
-	for (i = 0; i < 8; i++)
-		error += guest_msr_ro(vmx, MSR_APIC_ISR0 + i);
-
-	for (i = 0; i < 8; i++)
-		error += guest_msr_ro(vmx, MSR_APIC_TMR0 + i);
-
-	for (i = 0; i < 8; i++)
-		error += guest_msr_ro(vmx, MSR_APIC_IRR0 + i);
-
-	error += guest_msr_ro(vmx, MSR_APIC_ESR);
-	error += guest_msr_ro(vmx, MSR_APIC_LVT_TIMER);
-	error += guest_msr_ro(vmx, MSR_APIC_LVT_THERMAL);
-	error += guest_msr_ro(vmx, MSR_APIC_LVT_PCINT);
-	error += guest_msr_ro(vmx, MSR_APIC_LVT_LINT0);
-	error += guest_msr_ro(vmx, MSR_APIC_LVT_LINT1);
-	error += guest_msr_ro(vmx, MSR_APIC_LVT_ERROR);
-	error += guest_msr_ro(vmx, MSR_APIC_ICR_TIMER);
-	error += guest_msr_ro(vmx, MSR_APIC_DCR_TIMER);
-	error += guest_msr_ro(vmx, MSR_APIC_ICR);
-
-	/*
-	 * Allow TPR, EOI and SELF_IPI MSRs to be read and written by the guest.
-	 *
-	 * These registers get special treatment described in the section
-	 * "Virtualizing MSR-Based APIC Accesses".
-	 */
-	error += guest_msr_rw(vmx, MSR_APIC_TPR);
-	error += guest_msr_rw(vmx, MSR_APIC_EOI);
-	error += guest_msr_rw(vmx, MSR_APIC_SELF_IPI);
-
-	return (error);
-}
-
 u_long
 vmx_fix_cr0(u_long cr0)
 {
@@ -606,11 +587,28 @@ vmx_disable(void *arg __unused)
 }
 
 static int
+vmx_fence_nmi_handler(struct trapframe *tf __unused)
+{
+	struct vmx_vcpu *vcpu;
+	uint64_t status;
+
+	/*
+	 * Claim pending PMC0 overflow NMIs generated by a determinism fence.
+	 */
+	status = rdmsr(MSR_IA_GLOBAL_STATUS);
+	if ((status & 1ULL) == 0)
+		return (0);
+
+	wrmsr(MSR_IA_GLOBAL_OVF_CTRL, 1ULL);
+	vcpu = vmx_active_fence_vcpu[curcpu];
+	if (vcpu != NULL)
+		atomic_store_int(&vcpu->det_fence_nmi_claimed, 1);
+	return (1);
+}
+
+static int
 vmx_modcleanup(void)
 {
-
-	if (pirvec >= 0)
-		lapic_ipi_free(pirvec);
 
 	if (vpid_unr != NULL) {
 		delete_unrhdr(vpid_unr);
@@ -621,6 +619,7 @@ vmx_modcleanup(void)
 		nmi_flush_l1d_sw = 0;
 
 	smp_rendezvous(NULL, vmx_disable, NULL, NULL);
+	nmi_remove_handler(vmx_fence_nmi_handler);
 
 	if (vmxon_region != NULL)
 		kmem_free(vmxon_region, (mp_maxid + 1) * PAGE_SIZE);
@@ -671,7 +670,7 @@ vmx_modinit(int ipinum)
 {
 	int error;
 	uint64_t basic, fixed0, fixed1, feature_control;
-	uint32_t tmp, procbased2_vid_bits;
+	uint32_t tmp;
 
 	/* CPUID.1:ECX[bit 5] must be 1 for processor to support VMX */
 	if (!(cpu_feature2 & CPUID2_VMX)) {
@@ -779,6 +778,11 @@ vmx_modinit(int ipinum)
 					PROCBASED_MTF, 0,
 					&tmp) == 0);
 
+	cap_rdpmc_exit = (vmx_set_ctlreg(MSR_VMX_PROCBASED_CTLS,
+					MSR_VMX_TRUE_PROCBASED_CTLS,
+					PROCBASED_RDPMC_EXITING, 0,
+					&tmp) == 0);
+
 	cap_pause_exit = (vmx_set_ctlreg(MSR_VMX_PROCBASED_CTLS,
 					 MSR_VMX_TRUE_PROCBASED_CTLS,
 					 PROCBASED_PAUSE_EXITING, 0,
@@ -838,6 +842,14 @@ vmx_modinit(int ipinum)
 	    MSR_VMX_PROCBASED_CTLS2, PROCBASED2_ENABLE_INVPCID, 0,
 	    &tmp) == 0);
 
+	cap_rdrand_exit = (vmx_set_ctlreg(MSR_VMX_PROCBASED_CTLS2,
+	    MSR_VMX_PROCBASED_CTLS2, PROCBASED2_RDRAND_EXITING, 0,
+	    &tmp) == 0);
+
+	cap_rdseed_exit = (vmx_set_ctlreg(MSR_VMX_PROCBASED_CTLS2,
+	    MSR_VMX_PROCBASED_CTLS2, PROCBASED2_RDSEED_EXITING, 0,
+	    &tmp) == 0);
+
 	/*
 	 * Check support for TPR shadow.
 	 */
@@ -859,62 +871,6 @@ vmx_modinit(int ipinum)
 		procbased_ctls &= ~PROCBASED_CR8_LOAD_EXITING;
 		procbased_ctls &= ~PROCBASED_CR8_STORE_EXITING;
 	}
-
-	/*
-	 * Check support for virtual interrupt delivery.
-	 */
-	procbased2_vid_bits = (PROCBASED2_VIRTUALIZE_APIC_ACCESSES |
-	    PROCBASED2_VIRTUALIZE_X2APIC_MODE |
-	    PROCBASED2_APIC_REGISTER_VIRTUALIZATION |
-	    PROCBASED2_VIRTUAL_INTERRUPT_DELIVERY);
-
-	error = vmx_set_ctlreg(MSR_VMX_PROCBASED_CTLS2, MSR_VMX_PROCBASED_CTLS2,
-	    procbased2_vid_bits, 0, &tmp);
-	if (error == 0 && tpr_shadowing) {
-		virtual_interrupt_delivery = 1;
-#ifndef BURN_BRIDGES
-		TUNABLE_INT_FETCH("hw.vmm.vmx.use_apic_vid",
-		    &virtual_interrupt_delivery);
-#endif
-		TUNABLE_INT_FETCH("hw.vmm.vmx.cap.virtual_interrupt_delivery",
-		    &virtual_interrupt_delivery);
-	}
-
-	if (virtual_interrupt_delivery) {
-		procbased_ctls |= PROCBASED_USE_TPR_SHADOW;
-		procbased_ctls2 |= procbased2_vid_bits;
-		procbased_ctls2 &= ~PROCBASED2_VIRTUALIZE_X2APIC_MODE;
-
-		/*
-		 * Check for Posted Interrupts only if Virtual Interrupt
-		 * Delivery is enabled.
-		 */
-		error = vmx_set_ctlreg(MSR_VMX_PINBASED_CTLS,
-		    MSR_VMX_TRUE_PINBASED_CTLS, PINBASED_POSTED_INTERRUPT, 0,
-		    &tmp);
-		if (error == 0) {
-			pirvec = lapic_ipi_alloc(pti ? &IDTVEC(justreturn1_pti) :
-			    &IDTVEC(justreturn));
-			if (pirvec < 0) {
-				if (bootverbose) {
-					printf("vmx_modinit: unable to "
-					    "allocate posted interrupt "
-					    "vector\n");
-				}
-			} else {
-				posted_interrupts = 1;
-#ifndef BURN_BRIDGES
-				TUNABLE_INT_FETCH("hw.vmm.vmx.use_apic_pir",
-				    &posted_interrupts);
-#endif
-				TUNABLE_INT_FETCH("hw.vmm.vmx.cap.posted_interrupts",
-				    &posted_interrupts);
-			}
-		}
-	}
-
-	if (posted_interrupts)
-		    pinbased_ctls |= PINBASED_POSTED_INTERRUPT;
 
 	/* Initialize EPT */
 	error = ept_init(ipinum);
@@ -989,6 +945,7 @@ vmx_modinit(int ipinum)
 	vmxon_region = kmem_malloc((mp_maxid + 1) * PAGE_SIZE,
 	    M_WAITOK | M_ZERO);
 	smp_rendezvous(NULL, vmx_enable, NULL, NULL);
+	nmi_register_handler(vmx_fence_nmi_handler);
 
 	vmx_initialized = 1;
 
@@ -1117,13 +1074,6 @@ vmx_init(struct vm *vm, pmap_t pmap)
 	    ((cap_rdpid || cap_rdtscp) && guest_msr_ro(vmx, MSR_TSC_AUX)))
 		panic("vmx_init: error setting guest msr access");
 
-	if (virtual_interrupt_delivery) {
-		error = vm_map_mmio(vm, DEFAULT_APIC_BASE, PAGE_SIZE,
-		    APIC_ACCESS_ADDRESS);
-		/* XXX this should really return an error to the caller */
-		KASSERT(error == 0, ("vm_map_mmio(apicbase) error %d", error));
-	}
-
 	vmx->pmap = pmap;
 	return (vmx);
 }
@@ -1148,8 +1098,12 @@ vmx_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 	    M_WAITOK | M_ZERO);
 	vcpu->apic_page = malloc_aligned(PAGE_SIZE, PAGE_SIZE, M_VMX,
 	    M_WAITOK | M_ZERO);
-	vcpu->pir_desc = malloc_aligned(sizeof(*vcpu->pir_desc), 64, M_VMX,
-	    M_WAITOK | M_ZERO);
+	vcpu->pmc_msr_area = malloc_aligned(
+	    sizeof(struct msr_entry) * PMC_MSR_COUNT_MAX, 16,
+	    M_VMX, M_WAITOK | M_ZERO);
+	vcpu->pmc_exit_msr_area = malloc_aligned(
+	    sizeof(struct msr_entry), 16,
+	    M_VMX, M_WAITOK | M_ZERO);
 
 	vmcs = vcpu->vmcs;
 	vmcs->identifier = vmx_revision();
@@ -1174,10 +1128,14 @@ vmx_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 		KASSERT(cap_wbinvd_exit, ("WBINVD trap not available"));
 		procbased_ctls2 |= PROCBASED2_WBINVD_EXITING;
 	}
-	error += vmwrite(VMCS_SEC_PROC_BASED_CTLS, procbased_ctls2);
-	error += vmwrite(VMCS_EXIT_CTLS, exit_ctls);
-	error += vmwrite(VMCS_ENTRY_CTLS, entry_ctls);
-	error += vmwrite(VMCS_MSR_BITMAP, vtophys(vmx->msr_bitmap));
+		error += vmwrite(VMCS_SEC_PROC_BASED_CTLS, procbased_ctls2);
+		error += vmwrite(VMCS_EXIT_CTLS, exit_ctls);
+		error += vmwrite(VMCS_ENTRY_CTLS, entry_ctls);
+		if (vcpuid == 0) {
+			DHYVE_KLOG_VMX_CTLS(vcpu->vmx->vm, vcpu->vcpuid, 0, 1,
+			    pinbased_ctls, procbased_ctls2, exit_ctls);
+		}
+		error += vmwrite(VMCS_MSR_BITMAP, vtophys(vmx->msr_bitmap));
 	error += vmwrite(VMCS_VPID, vpid);
 
 	if (guest_l1d_flush && !guest_l1d_flush_sw) {
@@ -1203,17 +1161,6 @@ vmx_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 		error += vmwrite(VMCS_VIRTUAL_APIC, vtophys(vcpu->apic_page));
 	}
 
-	if (virtual_interrupt_delivery) {
-		error += vmwrite(VMCS_APIC_ACCESS, APIC_ACCESS_ADDRESS);
-		error += vmwrite(VMCS_EOI_EXIT0, 0);
-		error += vmwrite(VMCS_EOI_EXIT1, 0);
-		error += vmwrite(VMCS_EOI_EXIT2, 0);
-		error += vmwrite(VMCS_EOI_EXIT3, 0);
-	}
-	if (posted_interrupts) {
-		error += vmwrite(VMCS_PIR_VECTOR, pirvec);
-		error += vmwrite(VMCS_PIR_DESC, vtophys(vcpu->pir_desc));
-	}
 	VMCLEAR(vmcs);
 	KASSERT(error == 0, ("vmx_init: error customizing the vmcs"));
 
@@ -1454,6 +1401,9 @@ vmx_inject_nmi(struct vmx_vcpu *vcpu)
 	info = IDT_NMI | VMCS_INTR_T_NMI | VMCS_INTR_VALID;
 	vmcs_write(VMCS_ENTRY_INTR_INFO, info);
 
+	DHYVE_KLOG_NMI_INJECT(vcpu->vmx->vm, vcpu->vcpuid,
+	    vcpu->branch_count_total);
+
 	VMX_CTR0(vcpu, "Injecting vNMI");
 
 	/* Clear the request */
@@ -1506,6 +1456,11 @@ vmx_inject_interrupts(struct vmx_vcpu *vcpu, struct vlapic *vlapic,
 			vmcs_write(VMCS_ENTRY_EXCEPTION_ERROR, entryinfo >> 32);
 
 		vmcs_write(VMCS_ENTRY_INTR_INFO, info);
+
+		DHYVE_KLOG_EXCEPTION_INJECT(vcpu->vmx->vm, vcpu->vcpuid,
+		    vcpu->branch_count_total, vector,
+		    (info & VMCS_INTR_DEL_ERRCODE) ?
+		    (uint64_t)(entryinfo >> 32) : 0);
 	}
 
 	if (vm_nmi_pending(vcpu->vcpu)) {
@@ -1541,11 +1496,6 @@ vmx_inject_interrupts(struct vmx_vcpu *vcpu, struct vlapic *vlapic,
 	}
 
 	extint_pending = vm_extint_pending(vcpu->vcpu);
-
-	if (!extint_pending && virtual_interrupt_delivery) {
-		vmx_inject_pir(vlapic);
-		return;
-	}
 
 	/*
 	 * If interrupt-window exiting is already in effect then don't bother
@@ -1618,6 +1568,10 @@ vmx_inject_interrupts(struct vmx_vcpu *vcpu, struct vlapic *vlapic,
 	info = VMCS_INTR_T_HWINTR | VMCS_INTR_VALID;
 	info |= vector;
 	vmcs_write(VMCS_ENTRY_INTR_INFO, info);
+
+	DHYVE_KLOG_INTR_INJECT(vcpu->vmx->vm, vcpu->vcpuid,
+	    vcpu->branch_count_total, vector,
+	    extint_pending ? 1 : 0);
 
 	if (!extint_pending) {
 		/* Update the Local APIC ISR */
@@ -2155,169 +2109,6 @@ ept_emulation_fault(uint64_t ept_qual)
 	return (true);
 }
 
-static __inline int
-apic_access_virtualization(struct vmx_vcpu *vcpu)
-{
-	uint32_t proc_ctls2;
-
-	proc_ctls2 = vcpu->cap.proc_ctls2;
-	return ((proc_ctls2 & PROCBASED2_VIRTUALIZE_APIC_ACCESSES) ? 1 : 0);
-}
-
-static __inline int
-x2apic_virtualization(struct vmx_vcpu *vcpu)
-{
-	uint32_t proc_ctls2;
-
-	proc_ctls2 = vcpu->cap.proc_ctls2;
-	return ((proc_ctls2 & PROCBASED2_VIRTUALIZE_X2APIC_MODE) ? 1 : 0);
-}
-
-static int
-vmx_handle_apic_write(struct vmx_vcpu *vcpu, struct vlapic *vlapic,
-    uint64_t qual)
-{
-	int error, handled, offset;
-	uint32_t *apic_regs, vector;
-	bool retu;
-
-	handled = HANDLED;
-	offset = APIC_WRITE_OFFSET(qual);
-
-	if (!apic_access_virtualization(vcpu)) {
-		/*
-		 * In general there should not be any APIC write VM-exits
-		 * unless APIC-access virtualization is enabled.
-		 *
-		 * However self-IPI virtualization can legitimately trigger
-		 * an APIC-write VM-exit so treat it specially.
-		 */
-		if (x2apic_virtualization(vcpu) &&
-		    offset == APIC_OFFSET_SELF_IPI) {
-			apic_regs = (uint32_t *)(vlapic->apic_page);
-			vector = apic_regs[APIC_OFFSET_SELF_IPI / 4];
-			vlapic_self_ipi_handler(vlapic, vector);
-			return (HANDLED);
-		} else
-			return (UNHANDLED);
-	}
-
-	switch (offset) {
-	case APIC_OFFSET_ID:
-		vlapic_id_write_handler(vlapic);
-		break;
-	case APIC_OFFSET_LDR:
-		vlapic_ldr_write_handler(vlapic);
-		break;
-	case APIC_OFFSET_DFR:
-		vlapic_dfr_write_handler(vlapic);
-		break;
-	case APIC_OFFSET_SVR:
-		vlapic_svr_write_handler(vlapic);
-		break;
-	case APIC_OFFSET_ESR:
-		vlapic_esr_write_handler(vlapic);
-		break;
-	case APIC_OFFSET_ICR_LOW:
-		retu = false;
-		error = vlapic_icrlo_write_handler(vlapic, &retu);
-		if (error != 0 || retu)
-			handled = UNHANDLED;
-		break;
-	case APIC_OFFSET_CMCI_LVT:
-	case APIC_OFFSET_TIMER_LVT ... APIC_OFFSET_ERROR_LVT:
-		vlapic_lvt_write_handler(vlapic, offset);
-		break;
-	case APIC_OFFSET_TIMER_ICR:
-		vlapic_icrtmr_write_handler(vlapic);
-		break;
-	case APIC_OFFSET_TIMER_DCR:
-		vlapic_dcr_write_handler(vlapic);
-		break;
-	default:
-		handled = UNHANDLED;
-		break;
-	}
-	return (handled);
-}
-
-static bool
-apic_access_fault(struct vmx_vcpu *vcpu, uint64_t gpa)
-{
-
-	if (apic_access_virtualization(vcpu) &&
-	    (gpa >= DEFAULT_APIC_BASE && gpa < DEFAULT_APIC_BASE + PAGE_SIZE))
-		return (true);
-	else
-		return (false);
-}
-
-static int
-vmx_handle_apic_access(struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
-{
-	uint64_t qual;
-	int access_type, offset, allowed;
-
-	if (!apic_access_virtualization(vcpu))
-		return (UNHANDLED);
-
-	qual = vmexit->u.vmx.exit_qualification;
-	access_type = APIC_ACCESS_TYPE(qual);
-	offset = APIC_ACCESS_OFFSET(qual);
-
-	allowed = 0;
-	if (access_type == 0) {
-		/*
-		 * Read data access to the following registers is expected.
-		 */
-		switch (offset) {
-		case APIC_OFFSET_APR:
-		case APIC_OFFSET_PPR:
-		case APIC_OFFSET_RRR:
-		case APIC_OFFSET_CMCI_LVT:
-		case APIC_OFFSET_TIMER_CCR:
-			allowed = 1;
-			break;
-		default:
-			break;
-		}
-	} else if (access_type == 1) {
-		/*
-		 * Write data access to the following registers is expected.
-		 */
-		switch (offset) {
-		case APIC_OFFSET_VER:
-		case APIC_OFFSET_APR:
-		case APIC_OFFSET_PPR:
-		case APIC_OFFSET_RRR:
-		case APIC_OFFSET_ISR0 ... APIC_OFFSET_ISR7:
-		case APIC_OFFSET_TMR0 ... APIC_OFFSET_TMR7:
-		case APIC_OFFSET_IRR0 ... APIC_OFFSET_IRR7:
-		case APIC_OFFSET_CMCI_LVT:
-		case APIC_OFFSET_TIMER_CCR:
-			allowed = 1;
-			break;
-		default:
-			break;
-		}
-	}
-
-	if (allowed) {
-		vmexit_inst_emul(vmexit, DEFAULT_APIC_BASE + offset,
-		    VIE_INVALID_GLA);
-	}
-
-	/*
-	 * Regardless of whether the APIC-access is allowed this handler
-	 * always returns UNHANDLED:
-	 * - if the access is allowed then it is handled by emulating the
-	 *   instruction that caused the VM-exit (outside the critical section)
-	 * - if the access is not allowed then it will be converted to an
-	 *   exitcode of VM_EXITCODE_VMX and will be dealt with in userland.
-	 */
-	return (UNHANDLED);
-}
-
 static enum task_switch_reason
 vmx_task_switch_reason(uint64_t qual)
 {
@@ -2378,6 +2169,9 @@ emulate_rdmsr(struct vmx_vcpu *vcpu, u_int num, bool *retu)
 	return (error);
 }
 
+#define	DET_RDTSC_USERSPACE_THRESHOLD		262144ULL
+#define	DET_RDTSC_FORCE_USERSPACE_BRANCH	UINT64_MAX
+
 static int
 vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 {
@@ -2406,6 +2200,23 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 	qual = vmexit->u.vmx.exit_qualification;
 	reason = vmexit->u.vmx.exit_reason;
 	vmexit->exitcode = VM_EXITCODE_BOGUS;
+
+	/*
+	 * dhyve: Emit a non-deterministic heartbeat klog entry once per second of host wall-clock time.
+	 */
+	if (vcpu->pmc_enabled) {
+		struct bintime bt_now;
+		uint64_t elapsed_sec;
+
+		binuptime(&bt_now);
+		elapsed_sec = bt_now.sec - vcpu->det_heartbeat_start.sec;
+		if (elapsed_sec > vcpu->det_heartbeat_last_sec) {
+			vcpu->det_heartbeat_last_sec = elapsed_sec;
+			DHYVE_KLOG(vmx->vm, DKLOG_HEARTBEAT,
+			    vcpu->vcpuid, vcpu->branch_count_total,
+			    elapsed_sec, 0, 0, 0);
+		}
+	}
 
 	vmm_stat_incr(vcpu->vcpu, VMEXIT_COUNT, 1);
 	SDT_PROBE3(vmm, vmx, exit, entry, vmx, vcpuid, vmexit);
@@ -2549,6 +2360,8 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 			KASSERT(vmexit->exitcode != VM_EXITCODE_BOGUS,
 			    ("emulate_rdmsr retu with bogus exitcode"));
 		}
+		DHYVE_KLOG_MSR_READ(vcpu->vmx->vm, vcpu->vcpuid,
+		    vcpu->branch_count_total, ecx, vmxctx->guest_rax);
 		break;
 	case EXIT_REASON_WRMSR:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_WRMSR, 1);
@@ -2573,21 +2386,63 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 			KASSERT(vmexit->exitcode != VM_EXITCODE_BOGUS,
 			    ("emulate_wrmsr retu with bogus exitcode"));
 		}
+		DHYVE_KLOG_MSR_WRITE(vcpu->vmx->vm, vcpu->vcpuid,
+		    vcpu->branch_count_total, ecx,
+		    (uint64_t)edx << 32 | eax);
 		break;
 	case EXIT_REASON_HLT:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_HLT, 1);
 		SDT_PROBE3(vmm, vmx, exit, halt, vmx, vcpuid, vmexit);
 		vmexit->exitcode = VM_EXITCODE_HLT;
 		vmexit->u.hlt.rflags = vmcs_read(VMCS_GUEST_RFLAGS);
-		if (virtual_interrupt_delivery)
-			vmexit->u.hlt.intr_status =
-			    vmcs_read(VMCS_GUEST_INTR_STATUS);
-		else
-			vmexit->u.hlt.intr_status = 0;
+		vmexit->u.hlt.intr_status = 0;
+		DHYVE_KLOG_HLT(vcpu->vmx->vm, vcpu->vcpuid,
+		    vcpu->branch_count_total);
 		break;
 	case EXIT_REASON_MTF:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_MTRAP, 1);
 		SDT_PROBE3(vmm, vmx, exit, mtrap, vmx, vcpuid, vmexit);
+		/*
+		 * dhyve: Branch-count fence single-stepping.
+		 */
+		if (vcpu->det_fence_stepping) {
+			if (vcpu->branch_count_total >=
+			    vcpu->det_fence_target) {
+				enum vmx_det_fence_kind fence_kind;
+
+				fence_kind = vcpu->det_fence_kind;
+				/* Exact target reached — disarm MTF. */
+				vcpu->det_fence_stepping = false;
+				vcpu->det_fence_target = 0;
+				vcpu->det_fence_kind = VMX_DET_FENCE_NONE;
+				vcpu->cap.proc_ctls &= ~PROCBASED_MTF;
+				vmcs_write(VMCS_PRI_PROC_BASED_CTLS,
+				    vcpu->cap.proc_ctls);
+				vcpu->pmc_msr_area[1].val = PERFEVTSEL_BR_COND_RETIRED;
+				if (vmx_det_fence_is_timer_kind(fence_kind)) {
+					vmx_det_timer_check_all(vcpu,
+					    vm_lapic(vcpu->vcpu));
+					vmx_det_timer_fence_refresh(vcpu,
+					    vm_lapic(vcpu->vcpu), true);
+					return (1);
+				}
+				DHYVE_KLOG_FENCE_FIRE(vcpu->vmx->vm,
+				    vcpu->vcpuid,
+				    vcpu->branch_count_total);
+				vmexit->exitcode = VM_EXITCODE_DET_FENCE;
+				vmexit->inst_length = 0;
+				return (0);	/* not handled: exit to userspace */
+			}
+			/* Still stepping — stay in kernel loop. */
+			return (1);
+		}
+		if (vcpu->det_fence_nmi_armed) {
+			printf("dhyve MTF: nmi_armed=1 stepping=0 "
+			    "total=%llu target=%llu -- unexpected!\n",
+			    (unsigned long long)vcpu->branch_count_total,
+			    (unsigned long long)vcpu->det_fence_target);
+		}
+		/* Normal GDB single-step path. */
 		vmexit->exitcode = VM_EXITCODE_MTRAP;
 		vmexit->inst_length = 0;
 		break;
@@ -2599,6 +2454,8 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 	case EXIT_REASON_INTR_WINDOW:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_INTR_WINDOW, 1);
 		SDT_PROBE3(vmm, vmx, exit, intrwindow, vmx, vcpuid, vmexit);
+		DHYVE_KLOG_INTR_WINDOW(vcpu->vmx->vm, vcpu->vcpuid,
+		    vcpu->branch_count_total);
 		vmx_clear_int_window_exiting(vcpu);
 		return (1);
 	case EXIT_REASON_EXT_INTR:
@@ -2621,10 +2478,18 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 		 */
 		if (!(intr_info & VMCS_INTR_VALID))
 			return (1);
+		if ((intr_info & VMCS_INTR_T_MASK) == VMCS_INTR_T_NMI) {
+			vmm_stat_incr(vcpu->vcpu, VMEXIT_EXTINT, 1);
+			return (1);
+		}
 		KASSERT((intr_info & VMCS_INTR_VALID) != 0 &&
 		    (intr_info & VMCS_INTR_T_MASK) == VMCS_INTR_T_HWINTR,
 		    ("VM exit interruption info invalid: %#x", intr_info));
 		vmx_trigger_hostintr(intr_info & 0xff);
+		if (vcpu->pmc_enabled && !vcpu->det_fence_stepping) {
+			vmm_stat_incr(vcpu->vcpu, VMEXIT_EXTINT, 1);
+			return (1);
+		}
 
 		/*
 		 * This is special. We want to treat this as an 'handled'
@@ -2649,6 +2514,46 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 		vmexit->u.inout.rep = (qual & 0x20) ? 1 : 0;
 		vmexit->u.inout.port = (uint16_t)(qual >> 16);
 		vmexit->u.inout.eax = (uint32_t)(vmxctx->guest_rax);
+
+		/*
+		 * dhyve: Handle no-op I/O ports in-kernel with
+		 * busy-wait fast-forward detection.
+		 */
+		if (!vmexit->u.inout.string &&
+		    vmexit->u.inout.port == 0x80 &&
+		    vcpu->pmc_enabled) {
+			struct vlapic *vl = vm_lapic(vcpu->vcpu);
+			uint8_t value;
+			uint64_t meta;
+
+			value = (uint8_t)(vmxctx->guest_rax & 0xFF);
+			meta = ((uint64_t)vmexit->u.inout.bytes << 4) |
+			    (in ? 1 : 0);
+			DHYVE_KLOG_IO80(vcpu->vmx->vm, vcpu->vcpuid,
+			    vcpu->branch_count_total, value, vmexit->rip, meta);
+
+			/* IN returns 0xFF (same as default) */
+			if (in)
+				vcpu->ctx.guest_rax =
+				    (vcpu->ctx.guest_rax &
+				    ~0xFFULL) | 0xFF;
+
+			/*
+			 * Check/fire deterministic timers at
+			 * current branch count.
+			 */
+			vmx_det_timer_check_all(vcpu, vl);
+
+			/* Advance RIP past the instruction */
+			vmexit->rip += vmexit->inst_length;
+			vmexit->inst_length = 0;
+			vmcs_write(VMCS_GUEST_RIP, vmexit->rip);
+
+			vmexit->exitcode = VM_EXITCODE_BOGUS;
+			handled = 1;
+			break;
+		}
+
 		if (vmexit->u.inout.string) {
 			inst_info = vmcs_read(VMCS_EXIT_INSTRUCTION_INFO);
 			vmexit->exitcode = VM_EXITCODE_INOUT_STR;
@@ -2760,7 +2665,7 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 		 */
 		gpa = vmcs_gpa();
 		if (vm_mem_allocated(vcpu->vcpu, gpa) ||
-		    ppt_is_mmio(vmx->vm, gpa) || apic_access_fault(vcpu, gpa)) {
+		    ppt_is_mmio(vmx->vm, gpa)) {
 			vmexit->exitcode = VM_EXITCODE_PAGING;
 			vmexit->inst_length = 0;
 			vmexit->u.paging.gpa = gpa;
@@ -2774,6 +2679,8 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 			SDT_PROBE4(vmm, vmx, exit, mmiofault,
 			    vmx, vcpuid, vmexit, gpa);
 		}
+		DHYVE_KLOG_EPT_FAULT(vcpu->vmx->vm, vcpu->vcpuid,
+		    vcpu->branch_count_total, gpa);
 		/*
 		 * If Virtual NMIs control is 1 and the VM-exit is due to an
 		 * EPT fault during the execution of IRET then we must restore
@@ -2785,27 +2692,6 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 		if ((idtvec_info & VMCS_IDT_VEC_VALID) == 0 &&
 		    (qual & EXIT_QUAL_NMIUDTI) != 0)
 			vmx_restore_nmi_blocking(vcpu);
-		break;
-	case EXIT_REASON_VIRTUALIZED_EOI:
-		vmexit->exitcode = VM_EXITCODE_IOAPIC_EOI;
-		vmexit->u.ioapic_eoi.vector = qual & 0xFF;
-		SDT_PROBE3(vmm, vmx, exit, eoi, vmx, vcpuid, vmexit);
-		vmexit->inst_length = 0;	/* trap-like */
-		break;
-	case EXIT_REASON_APIC_ACCESS:
-		SDT_PROBE3(vmm, vmx, exit, apicaccess, vmx, vcpuid, vmexit);
-		handled = vmx_handle_apic_access(vcpu, vmexit);
-		break;
-	case EXIT_REASON_APIC_WRITE:
-		/*
-		 * APIC-write VM exit is trap-like so the %rip is already
-		 * pointing to the next instruction.
-		 */
-		vmexit->inst_length = 0;
-		vlapic = vm_lapic(vcpu->vcpu);
-		SDT_PROBE4(vmm, vmx, exit, apicwrite,
-		    vmx, vcpuid, vmexit, vlapic);
-		handled = vmx_handle_apic_write(vcpu, vlapic, qual);
 		break;
 	case EXIT_REASON_XSETBV:
 		SDT_PROBE3(vmm, vmx, exit, xsetbv, vmx, vcpuid, vmexit);
@@ -2826,6 +2712,252 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 		handled = HANDLED;
 		break;
 	case EXIT_REASON_VMCALL:
+		/*
+		 * dhyve: Handle VMCALL as a hypercall, passing guest
+		 * register values to userspace for processing.
+		 */
+		SDT_PROBE3(vmm, vmx, exit, vminsn, vmx, vcpuid, vmexit);
+		vmexit->exitcode = VM_EXITCODE_VMCALL;
+		vmexit->u.vmcall.rax = vcpu->ctx.guest_rax;
+		vmexit->u.vmcall.rbx = vcpu->ctx.guest_rbx;
+		vmexit->u.vmcall.rcx = vcpu->ctx.guest_rcx;
+		vmexit->u.vmcall.rdx = vcpu->ctx.guest_rdx;
+		vmexit->u.vmcall.rdi = vcpu->ctx.guest_rdi;
+		vmexit->u.vmcall.rsi = vcpu->ctx.guest_rsi;
+		break;
+	case EXIT_REASON_RDTSC:
+	case EXIT_REASON_RDTSCP:
+		/*
+		 * dhyve: Handle RDTSC/RDTSCP entirely in-kernel
+		 * for deterministic virtual time.
+		 */
+		if (vmx_det_vtsc_active(vcpu)) {
+			struct vmxctx *ctx = &vcpu->ctx;
+			uint64_t delta_from_prev;
+			uint64_t delta_from_userspace;
+			uint64_t intr_flags;
+			uint64_t flags;
+			uint64_t userspace_flags;
+			uint64_t vtsc;
+			uint32_t gi;
+			uint16_t intr_status;
+
+			vlapic = vm_lapic(vcpu->vcpu);
+			vmx_det_timer_check_all(vcpu, vlapic);
+
+			if (vcpu->det_force_next_rdtsc_userspace) {
+				uint64_t user_flags;
+
+				user_flags = 0x1;
+				if (vcpu->det_rdtsc_batch_count != 0)
+					user_flags |= 0x2;
+				DHYVE_KLOG_RDTSC_USER(vcpu->vmx->vm, vcpu->vcpuid,
+				    vcpu->branch_count_total,
+				    vcpu->det_rdtsc_last_userspace_branch,
+				    vcpu->det_rdtsc_last_userspace_branch == 0 ?
+				    vcpu->branch_count_total :
+				    vcpu->branch_count_total -
+				    vcpu->det_rdtsc_last_userspace_branch,
+				    user_flags, vmexit->rip);
+				vcpu->det_force_next_rdtsc_userspace = false;
+			if (vcpu->det_rdtsc_batch_count != 0)
+				vcpu->det_rdtsc_batch_count = 0;
+			vcpu->det_rdtsc_last_userspace_branch =
+			    vcpu->branch_count_total;
+			vmexit->exitcode = VM_EXITCODE_RDTSC;
+			vmexit->u.rdtsc.is_rdtscp =
+			    (reason == EXIT_REASON_RDTSCP);
+			break;
+			}
+
+			if (vcpu->branch_count_total >=
+			    DET_RDTSC_FORCE_USERSPACE_BRANCH ||
+			    (vcpu->det_fence_user_target != 0 &&
+			    vcpu->branch_count_total + DET_FENCE_SKID_BUDGET >=
+			    vcpu->det_fence_user_target)) {
+				uint64_t user_flags;
+
+				user_flags = 0x4;
+				if (vcpu->det_fence_user_target != 0 &&
+				    vcpu->branch_count_total + DET_FENCE_SKID_BUDGET >=
+				    vcpu->det_fence_user_target)
+					user_flags |= 0x8;
+				if (vcpu->det_rdtsc_batch_count != 0)
+					user_flags |= 0x2;
+				DHYVE_KLOG_RDTSC_USER(vcpu->vmx->vm, vcpu->vcpuid,
+				    vcpu->branch_count_total,
+				    vcpu->det_rdtsc_last_userspace_branch,
+				    vcpu->det_rdtsc_last_userspace_branch == 0 ?
+				    vcpu->branch_count_total :
+				    vcpu->branch_count_total -
+				    vcpu->det_rdtsc_last_userspace_branch,
+				    user_flags, vmexit->rip);
+				if (vcpu->det_rdtsc_batch_count != 0)
+					vcpu->det_rdtsc_batch_count = 0;
+				vcpu->det_rdtsc_last_userspace_branch =
+				    vcpu->branch_count_total;
+				vmexit->exitcode = VM_EXITCODE_RDTSC;
+				vmexit->u.rdtsc.is_rdtscp =
+				    (reason == EXIT_REASON_RDTSCP);
+				break;
+			}
+
+			vtsc = vmx_det_vtsc_read(vcpu);
+			delta_from_prev = vcpu->det_rdtsc_last_branch == 0 ? 0 :
+			    vcpu->branch_count_total - vcpu->det_rdtsc_last_branch;
+			delta_from_userspace =
+			    vcpu->det_rdtsc_last_userspace_branch == 0 ?
+			    vcpu->branch_count_total :
+			    vcpu->branch_count_total -
+			    vcpu->det_rdtsc_last_userspace_branch;
+			gi = vmcs_read(VMCS_GUEST_INTERRUPTIBILITY);
+			intr_status = vmcs_read(VMCS_GUEST_INTR_STATUS);
+			intr_flags = 0;
+			if (vm_nmi_pending(vcpu->vcpu))
+				intr_flags |= 0x1;
+			if (vm_extint_pending(vcpu->vcpu))
+				intr_flags |= 0x2;
+			if (vlapic_pending_intr(vlapic, NULL))
+				intr_flags |= 0x4;
+			if (gi & HWINTR_BLOCKING)
+				intr_flags |= 0x8;
+			if (gi & VMCS_INTERRUPTIBILITY_MOVSS_BLOCKING)
+				intr_flags |= 0x80;
+			if ((vcpu->cap.proc_ctls & PROCBASED_INT_WINDOW_EXITING) != 0)
+				intr_flags |= 0x10;
+			if ((intr_status & 0xff) != 0)
+				intr_flags |= 0x20;
+			flags = 0;
+			if (reason == EXIT_REASON_RDTSCP)
+				flags |= 0x1;
+			if (vcpu->det_rdtsc_last_timer_fired)
+				flags |= 0x2;
+			if (vcpu->det_rdtsc_last_rip == vmexit->rip)
+				flags |= 0x4;
+			flags |= intr_flags << 8;
+			flags |= ((uint64_t)curcpu) << 24;
+			if (delta_from_userspace >= DET_RDTSC_USERSPACE_THRESHOLD)
+				flags |= 0x8;
+			userspace_flags = 0;
+			if (vcpu->det_rdtsc_last_timer_fired)
+				userspace_flags |= 0x1;
+			if (vlapic_pending_intr(vlapic, NULL))
+				userspace_flags |= 0x2;
+			if (vm_extint_pending(vcpu->vcpu))
+				userspace_flags |= 0x4;
+			if ((userspace_flags &
+			    ~vcpu->det_rdtsc_last_userspace_flags) != 0)
+				flags |= 0x10;
+			if (vcpu->det_rdtsc_batch_count == 0) {
+				vcpu->det_rdtsc_batch_first_branch =
+				    vcpu->branch_count_total;
+				vcpu->det_rdtsc_batch_first_rip = vmexit->rip;
+				vcpu->det_rdtsc_batch_start_prev_userspace_branch =
+				    vcpu->det_rdtsc_last_userspace_branch;
+				vcpu->det_rdtsc_batch_start_delta_userspace =
+				    delta_from_userspace;
+				vcpu->det_rdtsc_batch_start_flags = 0;
+				if (vcpu->det_force_next_rdtsc_userspace)
+					vcpu->det_rdtsc_batch_start_flags |= 0x1;
+				if (delta_from_userspace >=
+				    DET_RDTSC_USERSPACE_THRESHOLD)
+					vcpu->det_rdtsc_batch_start_flags |= 0x2;
+			}
+			vcpu->det_rdtsc_batch_last_rip = vmexit->rip;
+			vcpu->det_rdtsc_batch_count++;
+			if (delta_from_userspace >=
+			    DET_RDTSC_USERSPACE_THRESHOLD) {
+				uint64_t user_flags;
+
+				user_flags = 0x8;
+				if (vcpu->det_rdtsc_batch_count != 0)
+					user_flags |= 0x2;
+				if ((userspace_flags &
+				    ~vcpu->det_rdtsc_last_userspace_flags) != 0)
+					user_flags |= 0x10;
+				DHYVE_KLOG_RDTSC_USER(vcpu->vmx->vm,
+				    vcpu->vcpuid,
+				    vcpu->branch_count_total,
+				    vcpu->det_rdtsc_last_userspace_branch,
+				    delta_from_userspace,
+				    user_flags, vmexit->rip);
+				if (vcpu->det_rdtsc_batch_count != 0)
+					vcpu->det_rdtsc_batch_count = 0;
+				vcpu->det_rdtsc_last_userspace_branch =
+				    vcpu->branch_count_total;
+				vcpu->det_rdtsc_last_userspace_flags =
+				    userspace_flags;
+				vmexit->exitcode = VM_EXITCODE_RDTSC;
+				vmexit->u.rdtsc.is_rdtscp =
+				    (reason == EXIT_REASON_RDTSCP);
+				break;
+			}
+
+			DHYVE_KLOG_RDTSC_EMU(vcpu->vmx->vm, vcpu->vcpuid,
+			    vcpu->branch_count_total, vtsc, vmexit->rip,
+			    delta_from_prev, flags);
+			vcpu->det_rdtsc_last_branch = vcpu->branch_count_total;
+			vcpu->det_rdtsc_last_rip = vmexit->rip;
+			vcpu->det_rdtsc_last_intr_flags = intr_flags;
+			vcpu->det_rdtsc_last_intr_status = intr_status;
+			vcpu->det_rdtsc_last_guest_intr_block =
+			    gi & (VMCS_INTERRUPTIBILITY_STI_BLOCKING |
+			    VMCS_INTERRUPTIBILITY_MOVSS_BLOCKING);
+
+			/* RAX = low 32 bits, RDX = high 32 bits */
+			ctx->guest_rax = vtsc & 0xFFFFFFFFULL;
+			ctx->guest_rdx = vtsc >> 32;
+
+			/* RDTSCP: also set RCX = processor ID (0) */
+			if (reason == EXIT_REASON_RDTSCP)
+				ctx->guest_rcx = 0;
+
+			/* Advance RIP past the instruction */
+			vmexit->rip += vmexit->inst_length;
+			vmexit->inst_length = 0;
+			vmcs_write(VMCS_GUEST_RIP, vmexit->rip);
+
+			vmexit->exitcode = VM_EXITCODE_BOGUS;
+			handled = 1;
+		} else {
+			/*
+			 * Fallback: exit to userspace if deterministic
+			 * mode is not fully configured.
+			 */
+			vmexit->exitcode = VM_EXITCODE_RDTSC;
+			vmexit->u.rdtsc.is_rdtscp =
+			    (reason == EXIT_REASON_RDTSCP);
+		}
+		break;
+	case EXIT_REASON_RDPMC:
+		if (vcpu->pmc_enabled) {
+			vlapic = vm_lapic(vcpu->vcpu);
+			vmx_det_timer_check_all_fired(vcpu, vlapic);
+			vm_inject_ud(vcpu->vcpu);
+			handled = HANDLED;
+		} else {
+			vmexit->exitcode = VM_EXITCODE_VMX;
+			vmexit->u.vmx.status = VM_SUCCESS;
+			vmexit->u.vmx.inst_type = 0;
+			vmexit->u.vmx.inst_error = 0;
+		}
+		break;
+	case EXIT_REASON_RDRAND:
+		/*
+		 * dhyve: Handle RDRAND for deterministic RNG.
+		 */
+		vmexit->exitcode = VM_EXITCODE_RDRAND;
+		vmexit->u.rdrand.is_rdseed = 0;
+		vmx_paging_info(&vmexit->u.rdrand.paging);
+		break;
+	case EXIT_REASON_RDSEED:
+		/*
+		 * dhyve: Handle RDSEED for deterministic RNG.
+		 */
+		vmexit->exitcode = VM_EXITCODE_RDRAND;
+		vmexit->u.rdrand.is_rdseed = 1;
+		vmx_paging_info(&vmexit->u.rdrand.paging);
+		break;
 	case EXIT_REASON_VMCLEAR:
 	case EXIT_REASON_VMLAUNCH:
 	case EXIT_REASON_VMPTRLD:
@@ -3044,7 +3176,9 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 	struct vmcs *vmcs;
 	struct vm_exit *vmexit;
 	struct vlapic *vlapic;
-	uint32_t exit_reason;
+	uint32_t exit_reason = UINT32_MAX;
+	uint32_t raw_exit_reason;
+	uint64_t pmc_delta, pmc_count, pmc_prev;
 	struct region_descriptor gdtr, idtr;
 	uint16_t ldt_sel;
 
@@ -3055,10 +3189,17 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 	vlapic = vm_lapic(vcpu->vcpu);
 	vmexit = vm_exitinfo(vcpu->vcpu);
 	launched = 0;
+	pmc_delta = pmc_count = pmc_prev = 0;
+	raw_exit_reason = UINT32_MAX;
+	vcpu->det_rdtsc_batch_count = 0;
+	vcpu->det_rdtsc_batch_start_prev_userspace_branch = 0;
+	vcpu->det_rdtsc_batch_start_delta_userspace = 0;
+	vcpu->det_rdtsc_batch_start_flags = 0;
 
 	KASSERT(vmxctx->pmap == pmap,
 	    ("pmap %p different than ctx pmap %p", pmap, vmxctx->pmap));
 
+	sched_pin();
 	vmx_msr_guest_enter(vcpu);
 
 	VMPTRLD(vmcs);
@@ -3075,6 +3216,32 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 
 	vmcs_write(VMCS_GUEST_RIP, rip);
 	vmx_set_pcpu_defaults(vmx, vcpu, pmap);
+
+	/*
+	 * dhyve: Reset per-userspace-exit branch count.
+	 */
+	vmexit->branch_count = 0;
+	vmexit->vtime_ns_total = vmx_det_vtime(vcpu);
+	vmexit->vtsc_total = vmx_det_vtsc(vcpu);
+	if (vcpu->pmc_enabled) {
+		/*
+		 * Rebase pmc_last_count to the PMC0 value that VM-entry will
+		 * load for this userspace run.  This keeps the first delta in
+		 * the handled loop anchored to the current saved counter value
+		 * even if a prior control path updated pmc_msr_area[0].val
+		 * without a matching userspace-visible exit.
+		 */
+		vcpu->pmc_last_count = vcpu->pmc_msr_area[0].val &
+		    vcpu->pmc_mask;
+	}
+	/*
+	 * dhyve: Do NOT reset pmc_msr_area[0].val here.
+	 * The counter free-runs: hardware saved the current
+	 * PMC0 value on the last VM exit, and will load it
+	 * back on the next VM entry, so counting continues
+	 * from where it left off.
+	 */
+
 	do {
 		KASSERT(vmcs_guest_rip() == rip, ("%s: vmcs guest rip mismatch "
 		    "%#lx/%#lx", __func__, vmcs_guest_rip(), rip));
@@ -3099,6 +3266,20 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 		 * pmap_invalidate_ept().
 		 */
 		disable_intr();
+		if (vcpu->pmc_enabled) {
+			uint64_t timer_target;
+
+			/*
+			 * A handled host interrupt can advance branch_count_total and
+			 * immediately restart the in-kernel loop.  Consume any timer
+			 * that is already due before vmx_inject_interrupts() runs so
+			 * the next VM entry sees the pending virtual interrupt.
+			 */
+			timer_target = vmx_det_next_timer_target(vcpu, vlapic);
+			if (timer_target != 0 &&
+			    timer_target <= vmx_det_timer_vtsc(vcpu))
+				vmx_det_timer_check_all(vcpu, vlapic);
+		}
 		vmx_inject_interrupts(vcpu, vlapic, rip);
 
 		/*
@@ -3142,7 +3323,7 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 		 * If TPR Shadowing is enabled, the TPR Threshold
 		 * must be updated right before entering the guest.
 		 */
-		if (tpr_shadowing && !virtual_interrupt_delivery) {
+		if (tpr_shadowing) {
 			if ((vcpu->cap.proc_ctls & PROCBASED_USE_TPR_SHADOW) != 0) {
 				vmcs_write(VMCS_TPR_THRESHOLD, vlapic_get_cr8(vlapic));
 			}
@@ -3190,7 +3371,42 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 		vmx_pmap_activate(vmx, pmap);
 
 		vmx_run_trace(vcpu);
+
+		/*
+		 * dhyve: Fence LVTPC programming.
+		 */
+		if (vcpu->det_fence_nmi_armed && x2apic_mode)
+			wrmsr(MSR_APIC_LVT_PCINT, APIC_LVT_DM_NMI);
+		vmx_det_timer_fence_refresh(vcpu, vlapic, true);
+		if (vcpu->det_fence_nmi_armed)
+			vmx_active_fence_vcpu[curcpu] = vcpu;
+		else
+			vmx_active_fence_vcpu[curcpu] = NULL;
+
 		rc = vmx_enter_guest(vmxctx, vmx, launched);
+
+		/*
+		 * dhyve: Read guest branch count from VMCS MSR
+		 * store area.  Hardware saved IA32_PMC0 here
+		 * atomically during VM exit.
+		 */
+		if (vcpu->pmc_enabled) {
+			uint64_t count, delta;
+
+			count = vcpu->pmc_msr_area[0].val & vcpu->pmc_mask;
+			delta = (count - vcpu->pmc_last_count) & vcpu->pmc_mask;
+
+			vcpu->pmc_last_count = count;
+			vcpu->branch_count_total += delta;
+			vmexit->branch_count += delta;
+
+			pmc_delta = delta;
+			pmc_count = count;
+			pmc_prev = count - delta;
+
+			vmx_det_sync_time_devices(vcpu, vlapic);
+
+		}
 
 		vmx_pmap_deactivate(vmx, pmap);
 		vmx_dr_leave_guest(vmxctx);
@@ -3205,22 +3421,155 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 		vmexit->inst_length = vmexit_instruction_length();
 		vmexit->u.vmx.exit_reason = exit_reason = vmcs_exit_reason();
 		vmexit->u.vmx.exit_qualification = vmcs_exit_qualification();
-
 		/* Update 'nextrip' */
 		vcpu->state.nextrip = rip;
 
 		if (rc == VMX_GUEST_VMEXIT) {
-			vmx_exit_handle_nmi(vcpu, vmexit);
+			bool fence_nmi_fired = false;
+
+			raw_exit_reason = exit_reason;
+			/*
+			 * dhyve: Fence overflow detection.
+			 */
+			if (vcpu->det_fence_nmi_armed) {
+				uint64_t ovf_status;
+				u_int host_claimed;
+
+				host_claimed = atomic_readandclear_int(
+				    &vcpu->det_fence_nmi_claimed);
+				ovf_status = rdmsr(MSR_IA_GLOBAL_STATUS);
+				if (host_claimed != 0 || (ovf_status & 1ULL) != 0) {
+					/* Clear PMC0 overflow status. */
+					if ((ovf_status & 1ULL) != 0)
+						wrmsr(MSR_IA_GLOBAL_OVF_CTRL, 1ULL);
+					fence_nmi_fired = true;
+				}
+			}
+
+			/*
+			 * Fence transition: VMCS writes must happen while
+			 * interrupts are still disabled (VMCS is loaded on
+			 * this CPU; enabling interrupts risks migration to
+			 * another CPU where the VMCS is not loaded).
+			 */
+			if (fence_nmi_fired) {
+				vmx_det_fence_nmi_fire(vcpu);
+			/*
+			 * Only suppress vmx_exit_handle_nmi() if this
+			 * exit is itself an NMI exit (EXIT_REASON_EXCEPTION
+			 * with NMI type) — we've already consumed the NMI
+			 * via PMC overflow polling above.  For other exit
+			 * reasons vmx_exit_handle_nmi() is a no-op anyway.
+			 */
+				if (exit_reason != EXIT_REASON_EXCEPTION)
+					vmx_exit_handle_nmi(vcpu, vmexit);
+			} else
+				vmx_exit_handle_nmi(vcpu, vmexit);
+
 			enable_intr();
+
 			handled = vmx_exit_process(vmx, vcpu, vmexit);
 		} else {
+			raw_exit_reason = exit_reason;
 			enable_intr();
 			vmx_exit_inst_error(vmxctx, rc, vmexit);
 		}
 		launched = 1;
+		vmx_active_fence_vcpu[curcpu] = NULL;
+
+		if (vmexit->exitcode == VM_EXITCODE_REQIDLE)
+			raw_exit_reason = EXIT_REASON_EXT_INTR;
+
 		vmx_exit_trace(vcpu, rip, exit_reason, handled);
+		/*
+		 * dhyve: Skip generic klog for high-frequency exits.
+		 */
+		if (exit_reason != EXIT_REASON_EXT_INTR &&
+		    exit_reason != EXIT_REASON_MTF &&
+		    exit_reason != EXIT_REASON_EPT_FAULT &&
+		    !(handled &&
+		      (exit_reason == EXIT_REASON_RDTSC ||
+		       exit_reason == EXIT_REASON_RDTSCP ||
+		       exit_reason == EXIT_REASON_INOUT))) {
+			DHYVE_KLOG_VMENTRY(vcpu->vmx->vm, vcpu->vcpuid,
+			    vcpu->branch_count_total, rip);
+			if (vcpu->pmc_enabled)
+				DHYVE_KLOG_PMC_DELTA(vcpu->vmx->vm,
+				    vcpu->vcpuid,
+				    vcpu->branch_count_total,
+				    pmc_delta, 0,
+				    pmc_count, pmc_prev);
+			DHYVE_KLOG_VMEXIT(vcpu->vmx->vm, vcpu->vcpuid,
+			    vcpu->branch_count_total, exit_reason, rip);
+		}
 		rip = vmexit->rip;
+
+		if (vcpu->pmc_enabled && handled &&
+		    raw_exit_reason != EXIT_REASON_EXT_INTR)
+			vmx_det_timer_check_all(vcpu, vlapic);
+
+		/*
+		 * dhyve: Periodically return to userspace even when exits are handled in-kernel.
+		 */
+		if (handled && !vcpu->det_fence_stepping &&
+		    vmexit->branch_count >= 1048576) {
+			if (vcpu->pmc_enabled &&
+			    raw_exit_reason == EXIT_REASON_EXT_INTR) {
+				uint32_t extintr_vector;
+
+				extintr_vector = vmcs_read(VMCS_EXIT_INTR_INFO) & 0xff;
+				if (extintr_vector == 0xef) {
+					vcpu->pmc_last_count = pmc_count;
+					continue;
+				}
+				/*
+				 * Preserve the accumulated per-userspace branch count
+				 * across handled EXT_INTR exits. Rebase pmc_last_count so
+				 * the next delta counts only post-interrupt guest work,
+				 * but keep vmexit->branch_count so a host interrupt does
+				 * not erase prior deterministic guest progress from the
+				 * safety-valve accounting.
+				 */
+				vcpu->pmc_last_count = pmc_count;
+				continue;
+			}
+			handled = 0;
+			vmexit->exitcode = VM_EXITCODE_REQIDLE;
+			vmexit->inst_length = 0;
+		}
+
 	} while (handled);
+
+	/*
+	 * dhyve: Check deterministic LAPIC timer.
+	 */
+	if (vcpu->pmc_enabled &&
+	    vmexit->exitcode != VM_EXITCODE_BOGUS &&
+	    vmexit->exitcode != VM_EXITCODE_REQIDLE) {
+		vmx_det_timer_check_all(vcpu, vlapic);
+
+		/*
+		 * dhyve: HLT time-skipping.
+		 */
+		if (vmexit->exitcode == VM_EXITCODE_HLT) {
+			uint64_t next, old_vtsc, skip_target;
+
+			next = vmx_det_next_timer_target(vcpu, vlapic);
+			skip_target = next;
+			if (vcpu->det_timer_fence_vtsc_target != 0 &&
+			    (skip_target == 0 ||
+			    vcpu->det_timer_fence_vtsc_target < skip_target))
+				skip_target = vcpu->det_timer_fence_vtsc_target;
+			old_vtsc = vmx_det_fast_forward(vcpu, vlapic,
+			    skip_target);
+			if (old_vtsc != 0) {
+				DHYVE_KLOG_HLT_SKIP(vcpu->vmx->vm,
+				    vcpu->vcpuid,
+				    vcpu->branch_count_total,
+				    old_vtsc, skip_target);
+			}
+		}
+	}
 
 	/*
 	 * If a VM exit has been handled then the exitcode must be BOGUS
@@ -3236,7 +3585,14 @@ vmx_run(void *vcpui, register_t rip, pmap_t pmap, struct vm_eventinfo *evinfo)
 	    vmexit->exitcode);
 
 	VMCLEAR(vmcs);
+	vmx_active_fence_vcpu[curcpu] = NULL;
 	vmx_msr_guest_exit(vcpu);
+	sched_unpin();
+
+	/* dhyve: Report deterministic total branch count */
+	vmexit->branch_count_total = vcpu->branch_count_total;
+	vmexit->vtime_ns_total = vmx_det_vtime(vcpu);
+	vmexit->vtsc_total = vmx_det_vtsc(vcpu);
 
 	return (0);
 }
@@ -3247,7 +3603,8 @@ vmx_vcpu_cleanup(void *vcpui)
 	struct vmx_vcpu *vcpu = vcpui;
 
 	vpid_free(vcpu->state.vpid);
-	free(vcpu->pir_desc, M_VMX);
+	free(vcpu->pmc_msr_area, M_VMX);
+	free(vcpu->pmc_exit_msr_area, M_VMX);
 	free(vcpu->apic_page, M_VMX);
 	free(vcpu->vmcs, M_VMX);
 	free(vcpu, M_VMX);
@@ -3257,9 +3614,6 @@ static void
 vmx_cleanup(void *vmi)
 {
 	struct vmx *vmx = vmi;
-
-	if (virtual_interrupt_delivery)
-		vm_unmap_mmio(vmx->vm, DEFAULT_APIC_BASE, PAGE_SIZE);
 
 	free(vmx->msr_bitmap, M_VMX);
 	free(vmx, M_VMX);
@@ -3575,7 +3929,12 @@ vmx_getcap(void *vcpui, int type, int *retval)
 		break;
 	case VM_CAP_BPT_EXIT:
 	case VM_CAP_IPI_EXIT:
+	case VM_CAP_RDTSC_EXIT:
 		ret = 0;
+		break;
+	case VM_CAP_RDRAND_EXIT:
+		if (cap_rdrand_exit)
+			ret = 0;
 		break;
 	default:
 		break;
@@ -3680,6 +4039,210 @@ vmx_setcap(void *vcpui, int type, int val)
 	case VM_CAP_MASK_HWINTR:
 		retval = 0;
 		break;
+	case VM_CAP_RDTSC_EXIT:
+		/*
+		 * dhyve: Enable/disable RDTSC exiting for deterministic
+		 * virtual time. When enabled, RDTSC/RDTSCP cause VM exits
+		 * so userspace can return a virtual TSC value.
+		 *
+		 * Also enable PMC branch counting for virtual time.
+		 */
+		retval = 0;
+		pptr = &vcpu->cap.proc_ctls;
+		baseval = *pptr;
+		flag = PROCBASED_RDTSC_EXITING;
+		if (cap_rdpmc_exit)
+			flag |= PROCBASED_RDPMC_EXITING;
+		reg = VMCS_PRI_PROC_BASED_CTLS;
+
+		/*
+		 * Configure PMC for conditional branch counting.
+		 * IA32_PMC0 counts BR_INST_RETIRED.CONDITIONAL.
+		 */
+		if (val) {
+			vm_set_det_tsc(vcpu->vcpu, true);
+			vcpu->pmc_mask = vmx_pmc_mask();
+			vcpu->branch_count_total = 0;
+			vcpu->pmc_last_count = 0;
+			vcpu->pmc_enabled = true;
+			vcpu->det_tsc_skip_offset = 0;
+			vcpu->det_tsc_read_offset = 0;
+			vcpu->det_tsc_reads_total = 0;
+			vcpu->det_timer_fence_branch_target = 0;
+
+			/*
+			 * dhyve: Initialize wall-clock heartbeat.
+			 */
+			binuptime(&vcpu->det_heartbeat_start);
+			vcpu->det_heartbeat_last_sec = 0;
+
+			/*
+			 * dhyve: Pre-compute TSC multiplier for
+			 * in-kernel RDTSC handling.
+			 */
+			vcpu->det_tsc_per_branch_x1000 =
+			    (4000ULL * (2000000000ULL / 1000000ULL))
+			    / 1000ULL;
+
+			/* dhyve: Enable deterministic LAPIC timer */
+			vlapic = vm_lapic(vcpu->vcpu);
+			vlapic_set_det_timer(vlapic, true);
+
+			/* dhyve: Enable deterministic PIT timer */
+			vatpit_set_det_timer(vm_atpit(vcpu->vmx->vm),
+			    true);
+
+			/* dhyve: Enable deterministic PM timer */
+			vpmtmr_set_det_timer(vm_pmtmr(vcpu->vmx->vm),
+			    true);
+
+			/* dhyve: Enable deterministic HPET timer */
+			vhpet_set_det_timer(vm_hpet(vcpu->vmx->vm),
+			    true);
+
+			/*
+			 * dhyve: Configure VMCS MSR load/store areas
+			 * for hardware-assisted branch counting.
+			 *
+			 * We load 3 MSRs on every VM entry:
+			 *  [0] IA32_PMC0 (free-running counter)
+			 *  [1] IA32_PERFEVTSEL0 =
+			 *      BR_INST_RETIRED.CONDITIONAL +
+			 *      EN + OS + USR
+			 *  [2] IA32_PERF_GLOBAL_CTRL = bit 0
+			 *      (enable general-purpose counter 0)
+			 *
+			 * Loading PERFEVTSEL0 and PERF_GLOBAL_CTRL
+			 * on every VM entry makes branch counting
+			 * work regardless of which physical CPU runs
+			 * the vCPU (unlike wrmsr which only sets the
+			 * current CPU).
+			 *
+			 * We only store 1 MSR on VM exit:
+			 *  [0] IA32_PMC0 (save counter)
+			 *
+			 * Both load and store point to the same
+			 * pmc_msr_area[0].  On exit, hardware saves
+			 * PMC0 to val.  On entry, hardware loads val
+			 * back into PMC0, so the counter free-runs
+			 * without software resets.
+			 */
+
+			/* [0] Counter: starts at 0, then free-runs */
+			vcpu->pmc_msr_area[0].index = MSR_IA32_PMC0;
+			vcpu->pmc_msr_area[0].val = 0;
+
+			/* [1] Event select: BR_INST_RETIRED.CONDITIONAL */
+			vcpu->pmc_msr_area[1].index =
+			    MSR_IA32_PERFEVTSEL0;
+			vcpu->pmc_msr_area[1].val =
+			    PERFEVTSEL_BR_COND_RETIRED;
+
+			/* [2] Enable general-purpose counter 0 (bit 0) */
+			vcpu->pmc_msr_area[2].index = MSR_IA_GLOBAL_CTRL;
+			vcpu->pmc_msr_area[2].val = (1ULL << 0);
+
+			/*
+			 * VM-exit MSR-load: write PERF_GLOBAL_CTRL=0 on every
+			 * VM exit so PMC0 stops counting in host context
+			 * before any host NMI handler can see an overflow.
+			 */
+			vcpu->pmc_exit_msr_area[0].index = MSR_IA_GLOBAL_CTRL;
+			vcpu->pmc_exit_msr_area[0].val = 0;
+
+			VMPTRLD(vmcs);
+			/* Store only PMC0 on exit (1 entry) */
+			vmcs_write(VMCS_EXIT_MSR_STORE,
+			    vtophys(&vcpu->pmc_msr_area[0]));
+			vmcs_write(VMCS_EXIT_MSR_STORE_COUNT, 1);
+			/* Load PERF_GLOBAL_CTRL=0 on exit (stop PMC in host) */
+			vmcs_write(VMCS_EXIT_MSR_LOAD,
+			    vtophys(vcpu->pmc_exit_msr_area));
+			vmcs_write(VMCS_EXIT_MSR_LOAD_COUNT, 1);
+			/* Load all 3 MSRs on entry */
+			vmcs_write(VMCS_ENTRY_MSR_LOAD,
+			    vtophys(&vcpu->pmc_msr_area[0]));
+			vmcs_write(VMCS_ENTRY_MSR_LOAD_COUNT,
+			    PMC_MSR_COUNT);
+			VMCLEAR(vmcs);
+		} else {
+			vm_set_det_tsc(vcpu->vcpu, false);
+			vcpu->pmc_enabled = false;
+
+			/* dhyve: Disable deterministic LAPIC timer */
+			vlapic = vm_lapic(vcpu->vcpu);
+			vlapic_set_det_timer(vlapic, false);
+
+			/* dhyve: Disable deterministic PIT timer */
+			vatpit_set_det_timer(vm_atpit(vcpu->vmx->vm),
+			    false);
+
+			/* dhyve: Disable deterministic PM timer */
+			vpmtmr_set_det_timer(vm_pmtmr(vcpu->vmx->vm),
+			    false);
+
+			/* dhyve: Disable deterministic HPET timer */
+			vhpet_set_det_timer(vm_hpet(vcpu->vmx->vm),
+			    false);
+
+			/*
+			 * Disable VMCS MSR load/store for PMC.
+			 */
+			VMPTRLD(vmcs);
+			vmcs_write(VMCS_EXIT_MSR_STORE_COUNT, 0);
+			vmcs_write(VMCS_ENTRY_MSR_LOAD_COUNT, 0);
+			VMCLEAR(vmcs);
+		}
+		break;
+	case VM_CAP_RDRAND_EXIT:
+		/*
+		 * dhyve: Enable/disable RDRAND/RDSEED exiting for
+		 * deterministic RNG. When enabled, RDRAND and RDSEED
+		 * cause VM exits so userspace can return deterministic
+		 * random values.
+		 */
+		if (!cap_rdrand_exit)
+			break;
+		retval = 0;
+		pptr = &vcpu->cap.proc_ctls2;
+		baseval = *pptr;
+		flag = PROCBASED2_RDRAND_EXITING;
+		reg = VMCS_SEC_PROC_BASED_CTLS;
+
+		/*
+		 * Also enable RDSEED exiting if the CPU supports it.
+		 * We handle both in the same exit path.
+		 */
+		if (val) {
+			VMPTRLD(vmcs);
+			baseval |= PROCBASED2_RDRAND_EXITING;
+			if (cap_rdseed_exit)
+				baseval |= PROCBASED2_RDSEED_EXITING;
+			error = vmwrite(VMCS_SEC_PROC_BASED_CTLS, baseval);
+			VMCLEAR(vmcs);
+
+			if (error)
+				return (error);
+
+			*pptr = baseval;
+		} else {
+			VMPTRLD(vmcs);
+			baseval &= ~PROCBASED2_RDRAND_EXITING;
+			baseval &= ~PROCBASED2_RDSEED_EXITING;
+			error = vmwrite(VMCS_SEC_PROC_BASED_CTLS, baseval);
+			VMCLEAR(vmcs);
+
+			if (error)
+				return (error);
+
+			*pptr = baseval;
+		}
+		/*
+		 * Skip the common pptr handling below since we already
+		 * wrote the VMCS.
+		 */
+		pptr = NULL;
+		break;
 	default:
 		break;
 	}
@@ -3730,194 +4293,8 @@ vmx_vmspace_free(struct vmspace *vmspace)
 
 struct vlapic_vtx {
 	struct vlapic	vlapic;
-	struct pir_desc	*pir_desc;
 	struct vmx_vcpu	*vcpu;
-	u_int	pending_prio;
 };
-
-#define VPR_PRIO_BIT(vpr)	(1 << ((vpr) >> 4))
-
-#define	VMX_CTR_PIR(vlapic, pir_desc, notify, vector, level, msg)	\
-do {									\
-	VLAPIC_CTR2(vlapic, msg " assert %s-triggered vector %d",	\
-	    level ? "level" : "edge", vector);				\
-	VLAPIC_CTR1(vlapic, msg " pir0 0x%016lx", pir_desc->pir[0]);	\
-	VLAPIC_CTR1(vlapic, msg " pir1 0x%016lx", pir_desc->pir[1]);	\
-	VLAPIC_CTR1(vlapic, msg " pir2 0x%016lx", pir_desc->pir[2]);	\
-	VLAPIC_CTR1(vlapic, msg " pir3 0x%016lx", pir_desc->pir[3]);	\
-	VLAPIC_CTR1(vlapic, msg " notify: %s", notify ? "yes" : "no");	\
-} while (0)
-
-/*
- * vlapic->ops handlers that utilize the APICv hardware assist described in
- * Chapter 29 of the Intel SDM.
- */
-static int
-vmx_set_intr_ready(struct vlapic *vlapic, int vector, bool level)
-{
-	struct vlapic_vtx *vlapic_vtx;
-	struct pir_desc *pir_desc;
-	uint64_t mask;
-	int idx, notify = 0;
-
-	vlapic_vtx = (struct vlapic_vtx *)vlapic;
-	pir_desc = vlapic_vtx->pir_desc;
-
-	/*
-	 * Keep track of interrupt requests in the PIR descriptor. This is
-	 * because the virtual APIC page pointed to by the VMCS cannot be
-	 * modified if the vcpu is running.
-	 */
-	idx = vector / 64;
-	mask = 1UL << (vector % 64);
-	atomic_set_long(&pir_desc->pir[idx], mask);
-
-	/*
-	 * A notification is required whenever the 'pending' bit makes a
-	 * transition from 0->1.
-	 *
-	 * Even if the 'pending' bit is already asserted, notification about
-	 * the incoming interrupt may still be necessary.  For example, if a
-	 * vCPU is HLTed with a high PPR, a low priority interrupt would cause
-	 * the 0->1 'pending' transition with a notification, but the vCPU
-	 * would ignore the interrupt for the time being.  The same vCPU would
-	 * need to then be notified if a high-priority interrupt arrived which
-	 * satisfied the PPR.
-	 *
-	 * The priorities of interrupts injected while 'pending' is asserted
-	 * are tracked in a custom bitfield 'pending_prio'.  Should the
-	 * to-be-injected interrupt exceed the priorities already present, the
-	 * notification is sent.  The priorities recorded in 'pending_prio' are
-	 * cleared whenever the 'pending' bit makes another 0->1 transition.
-	 */
-	if (atomic_cmpset_long(&pir_desc->pending, 0, 1) != 0) {
-		notify = 1;
-		vlapic_vtx->pending_prio = 0;
-	} else {
-		const u_int old_prio = vlapic_vtx->pending_prio;
-		const u_int prio_bit = VPR_PRIO_BIT(vector & APIC_TPR_INT);
-
-		if ((old_prio & prio_bit) == 0 && prio_bit > old_prio) {
-			atomic_set_int(&vlapic_vtx->pending_prio, prio_bit);
-			notify = 1;
-		}
-	}
-
-	VMX_CTR_PIR(vlapic, pir_desc, notify, vector, level,
-	    "vmx_set_intr_ready");
-	return (notify);
-}
-
-static int
-vmx_pending_intr(struct vlapic *vlapic, int *vecptr)
-{
-	struct vlapic_vtx *vlapic_vtx;
-	struct pir_desc *pir_desc;
-	struct LAPIC *lapic;
-	uint64_t pending, pirval;
-	uint8_t ppr, vpr, rvi;
-	struct vm_exit *vmexit;
-	int i;
-
-	/*
-	 * This function is only expected to be called from the 'HLT' exit
-	 * handler which does not care about the vector that is pending.
-	 */
-	KASSERT(vecptr == NULL, ("vmx_pending_intr: vecptr must be NULL"));
-
-	vlapic_vtx = (struct vlapic_vtx *)vlapic;
-	pir_desc = vlapic_vtx->pir_desc;
-	lapic = vlapic->apic_page;
-
-	/*
-	 * While a virtual interrupt may have already been
-	 * processed the actual delivery maybe pending the
-	 * interruptibility of the guest.  Recognize a pending
-	 * interrupt by reevaluating virtual interrupts
-	 * following Section 30.2.1 in the Intel SDM Volume 3.
-	 */
-	vmexit = vm_exitinfo(vlapic->vcpu);
-	KASSERT(vmexit->exitcode == VM_EXITCODE_HLT,
-	    ("vmx_pending_intr: exitcode not 'HLT'"));
-	rvi = vmexit->u.hlt.intr_status & APIC_TPR_INT;
-	ppr = lapic->ppr & APIC_TPR_INT;
-	if (rvi > ppr)
-		return (1);
-
-	pending = atomic_load_acq_long(&pir_desc->pending);
-	if (!pending)
-		return (0);
-
-	/*
-	 * If there is an interrupt pending then it will be recognized only
-	 * if its priority is greater than the processor priority.
-	 *
-	 * Special case: if the processor priority is zero then any pending
-	 * interrupt will be recognized.
-	 */
-	if (ppr == 0)
-		return (1);
-
-	VLAPIC_CTR1(vlapic, "HLT with non-zero PPR %d", lapic->ppr);
-
-	vpr = 0;
-	for (i = 3; i >= 0; i--) {
-		pirval = pir_desc->pir[i];
-		if (pirval != 0) {
-			vpr = (i * 64 + flsl(pirval) - 1) & APIC_TPR_INT;
-			break;
-		}
-	}
-
-	/*
-	 * If the highest-priority pending interrupt falls short of the
-	 * processor priority of this vCPU, ensure that 'pending_prio' does not
-	 * have any stale bits which would preclude a higher-priority interrupt
-	 * from incurring a notification later.
-	 */
-	if (vpr <= ppr) {
-		const u_int prio_bit = VPR_PRIO_BIT(vpr);
-		const u_int old = vlapic_vtx->pending_prio;
-
-		if (old > prio_bit && (old & prio_bit) == 0) {
-			vlapic_vtx->pending_prio = prio_bit;
-		}
-		return (0);
-	}
-	return (1);
-}
-
-static void
-vmx_intr_accepted(struct vlapic *vlapic, int vector)
-{
-
-	panic("vmx_intr_accepted: not expected to be called");
-}
-
-static void
-vmx_set_tmr(struct vlapic *vlapic, int vector, bool level)
-{
-	struct vlapic_vtx *vlapic_vtx;
-	struct vmcs *vmcs;
-	uint64_t mask, val;
-
-	KASSERT(vector >= 0 && vector <= 255, ("invalid vector %d", vector));
-	KASSERT(!vcpu_is_running(vlapic->vcpu, NULL),
-	    ("vmx_set_tmr: vcpu cannot be running"));
-
-	vlapic_vtx = (struct vlapic_vtx *)vlapic;
-	vmcs = vlapic_vtx->vcpu->vmcs;
-	mask = 1UL << (vector % 64);
-
-	VMPTRLD(vmcs);
-	val = vmcs_read(VMCS_EOI_EXIT(vector));
-	if (level)
-		val |= mask;
-	else
-		val &= ~mask;
-	vmcs_write(VMCS_EOI_EXIT(vector), val);
-	VMCLEAR(vmcs);
-}
 
 static void
 vmx_enable_x2apic_mode_ts(struct vlapic *vlapic)
@@ -3942,153 +4319,6 @@ vmx_enable_x2apic_mode_ts(struct vlapic *vlapic)
 	VMCLEAR(vmcs);
 }
 
-static void
-vmx_enable_x2apic_mode_vid(struct vlapic *vlapic)
-{
-	struct vlapic_vtx *vlapic_vtx;
-	struct vmx *vmx;
-	struct vmx_vcpu *vcpu;
-	struct vmcs *vmcs;
-	uint32_t proc_ctls2;
-	int error __diagused;
-
-	vlapic_vtx = (struct vlapic_vtx *)vlapic;
-	vcpu = vlapic_vtx->vcpu;
-	vmx = vcpu->vmx;
-	vmcs = vcpu->vmcs;
-
-	proc_ctls2 = vcpu->cap.proc_ctls2;
-	KASSERT((proc_ctls2 & PROCBASED2_VIRTUALIZE_APIC_ACCESSES) != 0,
-	    ("%s: invalid proc_ctls2 %#x", __func__, proc_ctls2));
-
-	proc_ctls2 &= ~PROCBASED2_VIRTUALIZE_APIC_ACCESSES;
-	proc_ctls2 |= PROCBASED2_VIRTUALIZE_X2APIC_MODE;
-	vcpu->cap.proc_ctls2 = proc_ctls2;
-
-	VMPTRLD(vmcs);
-	vmcs_write(VMCS_SEC_PROC_BASED_CTLS, proc_ctls2);
-	VMCLEAR(vmcs);
-
-	if (vlapic->vcpuid == 0) {
-		/*
-		 * The nested page table mappings are shared by all vcpus
-		 * so unmap the APIC access page just once.
-		 */
-		error = vm_unmap_mmio(vmx->vm, DEFAULT_APIC_BASE, PAGE_SIZE);
-		KASSERT(error == 0, ("%s: vm_unmap_mmio error %d",
-		    __func__, error));
-
-		/*
-		 * The MSR bitmap is shared by all vcpus so modify it only
-		 * once in the context of vcpu 0.
-		 */
-		error = vmx_allow_x2apic_msrs(vmx);
-		KASSERT(error == 0, ("%s: vmx_allow_x2apic_msrs error %d",
-		    __func__, error));
-	}
-}
-
-static void
-vmx_post_intr(struct vlapic *vlapic, int hostcpu)
-{
-
-	ipi_cpu(hostcpu, pirvec);
-}
-
-/*
- * Transfer the pending interrupts in the PIR descriptor to the IRR
- * in the virtual APIC page.
- */
-static void
-vmx_inject_pir(struct vlapic *vlapic)
-{
-	struct vlapic_vtx *vlapic_vtx;
-	struct pir_desc *pir_desc;
-	struct LAPIC *lapic;
-	uint64_t val, pirval;
-	int rvi, pirbase = -1;
-	uint16_t intr_status_old, intr_status_new;
-
-	vlapic_vtx = (struct vlapic_vtx *)vlapic;
-	pir_desc = vlapic_vtx->pir_desc;
-	if (atomic_cmpset_long(&pir_desc->pending, 1, 0) == 0) {
-		VLAPIC_CTR0(vlapic, "vmx_inject_pir: "
-		    "no posted interrupt pending");
-		return;
-	}
-
-	pirval = 0;
-	pirbase = -1;
-	lapic = vlapic->apic_page;
-
-	val = atomic_readandclear_long(&pir_desc->pir[0]);
-	if (val != 0) {
-		lapic->irr0 |= val;
-		lapic->irr1 |= val >> 32;
-		pirbase = 0;
-		pirval = val;
-	}
-
-	val = atomic_readandclear_long(&pir_desc->pir[1]);
-	if (val != 0) {
-		lapic->irr2 |= val;
-		lapic->irr3 |= val >> 32;
-		pirbase = 64;
-		pirval = val;
-	}
-
-	val = atomic_readandclear_long(&pir_desc->pir[2]);
-	if (val != 0) {
-		lapic->irr4 |= val;
-		lapic->irr5 |= val >> 32;
-		pirbase = 128;
-		pirval = val;
-	}
-
-	val = atomic_readandclear_long(&pir_desc->pir[3]);
-	if (val != 0) {
-		lapic->irr6 |= val;
-		lapic->irr7 |= val >> 32;
-		pirbase = 192;
-		pirval = val;
-	}
-
-	VLAPIC_CTR_IRR(vlapic, "vmx_inject_pir");
-
-	/*
-	 * Update RVI so the processor can evaluate pending virtual
-	 * interrupts on VM-entry.
-	 *
-	 * It is possible for pirval to be 0 here, even though the
-	 * pending bit has been set. The scenario is:
-	 * CPU-Y is sending a posted interrupt to CPU-X, which
-	 * is running a guest and processing posted interrupts in h/w.
-	 * CPU-X will eventually exit and the state seen in s/w is
-	 * the pending bit set, but no PIR bits set.
-	 *
-	 *      CPU-X                      CPU-Y
-	 *   (vm running)                (host running)
-	 *   rx posted interrupt
-	 *   CLEAR pending bit
-	 *				 SET PIR bit
-	 *   READ/CLEAR PIR bits
-	 *				 SET pending bit
-	 *   (vm exit)
-	 *   pending bit set, PIR 0
-	 */
-	if (pirval != 0) {
-		rvi = pirbase + flsl(pirval) - 1;
-		intr_status_old = vmcs_read(VMCS_GUEST_INTR_STATUS);
-		intr_status_new = (intr_status_old & 0xFF00) | rvi;
-		if (intr_status_new > intr_status_old) {
-			vmcs_write(VMCS_GUEST_INTR_STATUS, intr_status_new);
-			VLAPIC_CTR2(vlapic, "vmx_inject_pir: "
-			    "guest_intr_status changed from 0x%04x to 0x%04x",
-			    intr_status_old, intr_status_new);
-		}
-	}
-}
-
 static struct vlapic *
 vmx_vlapic_init(void *vcpui)
 {
@@ -4107,23 +4337,11 @@ vmx_vlapic_init(void *vcpui)
 	vlapic->apic_page = (struct LAPIC *)vcpu->apic_page;
 
 	vlapic_vtx = (struct vlapic_vtx *)vlapic;
-	vlapic_vtx->pir_desc = vcpu->pir_desc;
 	vlapic_vtx->vcpu = vcpu;
 
 	if (tpr_shadowing) {
 		vlapic->ops.enable_x2apic_mode = vmx_enable_x2apic_mode_ts;
 	}
-
-	if (virtual_interrupt_delivery) {
-		vlapic->ops.set_intr_ready = vmx_set_intr_ready;
-		vlapic->ops.pending_intr = vmx_pending_intr;
-		vlapic->ops.intr_accepted = vmx_intr_accepted;
-		vlapic->ops.set_tmr = vmx_set_tmr;
-		vlapic->ops.enable_x2apic_mode = vmx_enable_x2apic_mode_vid;
-	}
-
-	if (posted_interrupts)
-		vlapic->ops.post_intr = vmx_post_intr;
 
 	vlapic_init(vlapic);
 
@@ -4218,9 +4436,6 @@ vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 	SNAPSHOT_BUF_OR_LEAVE(vcpu->guest_msrs,
 	    sizeof(vcpu->guest_msrs), meta, err, done);
 
-	SNAPSHOT_BUF_OR_LEAVE(vcpu->pir_desc,
-	    sizeof(*vcpu->pir_desc), meta, err, done);
-
 	SNAPSHOT_BUF_OR_LEAVE(&vcpu->mtrr,
 	    sizeof(vcpu->mtrr), meta, err, done);
 
@@ -4246,6 +4461,101 @@ vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr2, meta, err, done);
 	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr3, meta, err, done);
 	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr6, meta, err, done);
+
+	/*
+	 * dhyve: Save/restore deterministic virtual time state.
+	 */
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->branch_count_total, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->pmc_last_count, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->pmc_enabled, meta, err, done);
+	SNAPSHOT_BUF_OR_LEAVE(vcpu->pmc_msr_area,
+	    sizeof(struct msr_entry) * PMC_MSR_COUNT_MAX, meta, err, done);
+	SNAPSHOT_BUF_OR_LEAVE(vcpu->pmc_exit_msr_area,
+	    sizeof(struct msr_entry), meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_tsc_per_branch_x1000, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_tsc_skip_offset, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_branch, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_rip, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_userspace_branch, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_userspace_flags, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_first_branch, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_first_rip, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_last_rip, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_count, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_start_prev_userspace_branch,
+	    meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_start_delta_userspace, meta,
+	    err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_batch_start_flags, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_force_next_rdtsc_userspace, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_timer_fired, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_intr_flags, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_intr_status, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_rdtsc_last_guest_intr_block, meta, err,
+	    done);
+	{
+		uint64_t heartbeat_sec, heartbeat_frac, heartbeat_last_sec;
+
+		/* Heartbeat state is host-wall-clock diagnostic state. */
+		heartbeat_sec = 0;
+		heartbeat_frac = 0;
+		heartbeat_last_sec = 0;
+		SNAPSHOT_VAR_OR_LEAVE(heartbeat_sec, meta, err, done);
+		SNAPSHOT_VAR_OR_LEAVE(heartbeat_frac, meta, err, done);
+		SNAPSHOT_VAR_OR_LEAVE(heartbeat_last_sec, meta, err, done);
+		if (meta->op == VM_SNAPSHOT_RESTORE) {
+			vcpu->det_heartbeat_start.sec = heartbeat_sec;
+			vcpu->det_heartbeat_start.frac = heartbeat_frac;
+			vcpu->det_heartbeat_last_sec = heartbeat_last_sec;
+		}
+	}
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_fence_user_target, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_timer_fence_vtsc_target, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_timer_fence_branch_target, meta, err,
+	    done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_fence_target, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_fence_kind, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_fence_stepping, meta, err, done);
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_fence_nmi_armed, meta, err, done);
+	{
+		u_int nmi_claimed;
+		nmi_claimed = vcpu->det_fence_nmi_claimed;
+		SNAPSHOT_VAR_OR_LEAVE(nmi_claimed, meta, err, done);
+		if (meta->op == VM_SNAPSHOT_RESTORE)
+			vcpu->det_fence_nmi_claimed = nmi_claimed;
+	}
+	SNAPSHOT_VAR_OR_LEAVE(vcpu->det_fence_saved_lvtpc, meta, err, done);
+
+	/*
+	 * dhyve: After restoring, update VMCS MSR area physical addresses
+	 * because pmc_msr_area and pmc_exit_msr_area may have been
+	 * reallocated at different physical addresses.
+	 */
+	if (meta->op == VM_SNAPSHOT_RESTORE && vcpu->pmc_enabled) {
+		if (!run) {
+			VMPTRLD(vmcs);
+		}
+		vmwrite(VMCS_EXIT_MSR_STORE,
+		    vtophys(&vcpu->pmc_msr_area[0]));
+		vmwrite(VMCS_EXIT_MSR_STORE_COUNT, 1);
+		vmwrite(VMCS_EXIT_MSR_LOAD,
+		    pmap_kextract((vm_offset_t)vcpu->pmc_exit_msr_area));
+		vmwrite(VMCS_EXIT_MSR_LOAD_COUNT, 1);
+		vmwrite(VMCS_ENTRY_MSR_LOAD,
+		    pmap_kextract((vm_offset_t)&vcpu->pmc_msr_area[0]));
+		vmwrite(VMCS_ENTRY_MSR_LOAD_COUNT, PMC_MSR_COUNT);
+		if (!run) {
+			VMCLEAR(vmcs);
+		}
+	}
 
 done:
 	return (err);

@@ -261,6 +261,7 @@ int vm_extint_pending(struct vcpu *vcpu);
 void vm_extint_clear(struct vcpu *vcpu);
 int vcpu_vcpuid(struct vcpu *vcpu);
 struct vm *vcpu_vm(struct vcpu *vcpu);
+void *vcpu_getcookie(struct vcpu *vcpu);
 struct vcpu *vm_vcpu(struct vm *vm, int cpu);
 struct vlapic *vm_lapic(struct vcpu *vcpu);
 struct vioapic *vm_ioapic(struct vm *vm);
@@ -377,6 +378,11 @@ void *vcpu_stats(struct vcpu *vcpu);
 void vcpu_notify_event(struct vcpu *vcpu, bool lapic_intr);
 struct vmspace *vm_vmspace(struct vm *vm);
 struct vm_mem *vm_mem(struct vm *vm);
+
+/* dhyve: Kernel log accessor */
+struct dhyve_klog;
+struct dhyve_klog *vm_get_klog(struct vm *vm);
+
 struct vatpic *vm_atpic(struct vm *vm);
 struct vatpit *vm_atpit(struct vm *vm);
 struct vpmtmr *vm_pmtmr(struct vm *vm);
@@ -429,6 +435,7 @@ int vm_get_intinfo(struct vcpu *vcpu, uint64_t *info1, uint64_t *info2);
  * value for the Time Stamp Counter to the guest.
  */
 void vm_set_tsc_offset(struct vcpu *vcpu, uint64_t offset);
+void vm_set_det_tsc(struct vcpu *vcpu, bool enabled);
 
 enum vm_reg_name vm_segment_name(int seg_encoding);
 
@@ -479,6 +486,8 @@ enum vm_cap_type {
 	VM_CAP_IPI_EXIT,
 	VM_CAP_MASK_HWINTR,
 	VM_CAP_RFLAGS_TF,
+	VM_CAP_RDTSC_EXIT,	/* dhyve: trap RDTSC/RDTSCP for vtime */
+	VM_CAP_RDRAND_EXIT,	/* dhyve: trap RDRAND/RDSEED for det. RNG */
 	VM_CAP_MAX
 };
 
@@ -628,6 +637,10 @@ enum vm_exitcode {
 	VM_EXITCODE_BPT,
 	VM_EXITCODE_IPI,
 	VM_EXITCODE_DB,
+	VM_EXITCODE_VMCALL,		/* dhyve: custom hypercall */
+	VM_EXITCODE_RDTSC,		/* dhyve: RDTSC/RDTSCP for vtime */
+	VM_EXITCODE_RDRAND,		/* dhyve: RDRAND/RDSEED for det. RNG */
+	VM_EXITCODE_DET_FENCE,		/* dhyve: exact branch fence reached */
 	VM_EXITCODE_MAX
 };
 
@@ -674,6 +687,20 @@ struct vm_exit {
 	enum vm_exitcode	exitcode;
 	int			inst_length;	/* 0 means unknown */
 	uint64_t		rip;
+	/*
+	 * dhyve: Conditional branches retired since last VM exit.
+	 */
+	uint64_t		branch_count;
+	/*
+	 * dhyve: Total guest conditional branches retired since VM start.
+	 */
+	uint64_t		branch_count_total;
+	/*
+	 * dhyve: Kernel-authored deterministic virtual time and TSC
+	 * corresponding to the current deterministic execution state.
+	 */
+	uint64_t		vtime_ns_total;
+	uint64_t		vtsc_total;
 	union {
 		struct vm_inout	inout;
 		struct vm_inout_str inout_str;
@@ -752,6 +779,32 @@ struct vm_exit {
 			uint32_t mode;
 			uint8_t vector;
 		} ipi;
+		/*
+		 * dhyve: VMCALL hypercall data.
+		 */
+		struct {
+			uint64_t rax;	/* hypercall number */
+			uint64_t rbx;	/* arg 1 */
+			uint64_t rcx;	/* arg 2 */
+			uint64_t rdx;	/* arg 3 */
+			uint64_t rdi;	/* buffer ptr (GPA) */
+			uint64_t rsi;	/* buffer size */
+		} vmcall;
+		/*
+		 * dhyve: RDTSC/RDTSCP exit for virtual time.
+		 */
+		struct {
+			int is_rdtscp;	/* 1 if RDTSCP, 0 if RDTSC */
+		} rdtsc;
+		/*
+		 * dhyve: RDRAND/RDSEED exit for deterministic RNG.
+		 */
+		struct {
+			int is_rdseed;	/* 1 if RDSEED, 0 if RDRAND */
+			int operand_size; /* 16, 32, or 64 bits */
+			int reg;	/* destination register */
+			struct vm_guest_paging paging;
+		} rdrand;
 		struct vm_task_switch task_switch;
 	} u;
 };

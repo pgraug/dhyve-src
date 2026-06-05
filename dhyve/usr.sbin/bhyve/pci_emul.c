@@ -109,6 +109,8 @@ static uint64_t pci_emul_membase32;
 static uint64_t pci_emul_membase64;
 static uint64_t pci_emul_memlim64;
 
+static pthread_mutex_t pci_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
+
 struct pci_bar_allocation {
 	TAILQ_ENTRY(pci_bar_allocation) chain;
 	struct pci_devinst *pdi;
@@ -1536,6 +1538,7 @@ init_pci(struct vmctx *ctx)
 
 	pci_emul_membase64 = vm_get_highmem_base(ctx) +
 	    vm_get_highmem_size(ctx);
+	pci_emul_membase64 = MAX(pci_emul_membase64, bhyve_devmem_maxaddr());
 	pci_emul_membase64 = roundup2(pci_emul_membase64, PCI_EMUL_MEMSIZE64);
 	pci_emul_memlim64 = pci_emul_membase64 + PCI_EMUL_MEMSIZE64;
 
@@ -2438,17 +2441,21 @@ pci_emul_cfgaddr(struct vmctx *ctx __unused, int in,
 	}
 
 	if (in) {
+		pthread_mutex_lock(&pci_cfg_lock);
 		x = (cfgbus << 16) | (cfgslot << 11) | (cfgfunc << 8) | cfgoff;
 		if (cfgenable)
 			x |= CONF1_ENABLE;
 		*eax = x;
+		pthread_mutex_unlock(&pci_cfg_lock);
 	} else {
+		pthread_mutex_lock(&pci_cfg_lock);
 		x = *eax;
 		cfgenable = (x & CONF1_ENABLE) == CONF1_ENABLE;
 		cfgoff = (x & PCI_REGMAX) & ~0x03;
 		cfgfunc = (x >> 8) & PCI_FUNCMAX;
 		cfgslot = (x >> 11) & PCI_SLOTMAX;
 		cfgbus = (x >> 16) & PCI_BUSMAX;
+		pthread_mutex_unlock(&pci_cfg_lock);
 	}
 
 	return (0);
@@ -2463,6 +2470,7 @@ pci_emul_cfgdata(struct vmctx *ctx __unused, int in, int port,
 
 	assert(bytes == 1 || bytes == 2 || bytes == 4);
 
+	pthread_mutex_lock(&pci_cfg_lock);
 	coff = cfgoff + (port - CONF1_DATA_PORT);
 	if (cfgenable) {
 		pci_cfgrw(in, cfgbus, cfgslot, cfgfunc, coff, bytes, eax);
@@ -2471,6 +2479,7 @@ pci_emul_cfgdata(struct vmctx *ctx __unused, int in, int port,
 		if (in)
 			*eax = 0xffffffff;
 	}
+	pthread_mutex_unlock(&pci_cfg_lock);
 	return (0);
 }
 

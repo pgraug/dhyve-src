@@ -30,3 +30,19 @@ tags
 .ccls-cache
 sys/*/compile
 /src.conf
+
+# dhyve: guest kernel images
+tools/dhyve/bzImage
+
+# MacOS
+.DS_Store
+
+*.log
+
+# Built disk images (large binaries, not checked in)
+*.img
+*.xfs.img.manifest.json
+
+
+# dhv config
+.dhv.toml

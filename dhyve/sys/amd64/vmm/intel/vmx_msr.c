@@ -38,6 +38,9 @@
 #include <machine/vmm.h>
 
 #include "vmx.h"
+#include "vmx_det.h"
+#include "vmcs.h"
+#include "vmx_controls.h"
 #include "vmx_msr.h"
 #include "x86.h"
 
@@ -433,6 +436,21 @@ vmx_rdmsr(struct vmx_vcpu *vcpu, u_int num, uint64_t *val, bool *retu)
 	case MSR_PAT:
 		*val = vcpu->guest_msrs[IDX_MSR_PAT];
 		break;
+	case MSR_TSC:
+		if (vmx_det_vtsc_active(vcpu))
+			*val = vmx_det_vtsc_read(vcpu);
+		else
+			error = EINVAL;
+		break;
+	case MSR_TSC_DEADLINE:
+		if (vcpu->pmc_enabled)
+			vm_inject_gp(vcpu->vcpu);
+		else
+			error = EINVAL;
+		break;
+	case MSR_DE_CFG:
+		*val = 0;
+		break;
 	default:
 		error = EINVAL;
 		break;
@@ -489,7 +507,16 @@ vmx_wrmsr(struct vmx_vcpu *vcpu, u_int num, uint64_t val, bool *retu)
 			vm_inject_gp(vcpu->vcpu);
 		break;
 	case MSR_TSC:
-		error = vmx_set_tsc_offset(vcpu, val - rdtsc());
+		if (vcpu->pmc_enabled)
+			vm_inject_gp(vcpu->vcpu);
+		else
+			error = vmx_set_tsc_offset(vcpu, val - rdtsc());
+		break;
+	case MSR_TSC_DEADLINE:
+		if (vcpu->pmc_enabled)
+			vm_inject_gp(vcpu->vcpu);
+		else
+			error = EINVAL;
 		break;
 	case MSR_TSC_AUX:
 		if (vmx_have_msr_tsc_aux)

@@ -339,7 +339,14 @@ enum {
 	/* checkpoint */
 	IOCNUM_SNAPSHOT_REQ = 113,
 
-	IOCNUM_RESTORE_TIME = 115
+	IOCNUM_RESTORE_TIME = 115,
+
+	/* dhyve: Kernel log ring buffer */
+	IOCNUM_KLOG_READ = 130,
+	IOCNUM_KLOG_CTL = 131,
+
+	/* dhyve: Deterministic branch-count fence */
+	IOCNUM_DET_FENCE_ARM = 132,
 };
 
 #define	VM_RUN		\
@@ -466,4 +473,45 @@ enum {
 	_IOWR('v', IOCNUM_SNAPSHOT_REQ, struct vm_snapshot_meta)
 #define VM_RESTORE_TIME \
 	_IOWR('v', IOCNUM_RESTORE_TIME, int)
+
+/**
+ * dhyve: Kernel log ring buffer ioctls.
+ */
+struct vm_klog_read {
+	uint64_t	buf;		/* userspace buffer pointer */
+	uint32_t	max_entries;	/* in: max entries to read */
+	uint32_t	num_entries;	/* out: entries actually read */
+	uint32_t	overflow;	/* out: overflow count since last */
+	uint32_t	watermark;	/* out: 1 if high watermark hit */
+};
+
+struct vm_klog_ctl {
+	uint32_t	cmd;		/* KLOG_ENABLE/DISABLE/QUERY */
+	uint32_t	arg;		/* command-specific */
+	uint32_t	result;		/* out: result */
+	uint32_t	_pad;
+};
+
+/*
+ * Klog control commands (for VM_KLOG_CTL ioctl).
+ */
+#define	DHYVE_KLOG_CTL_ENABLE		1
+#define	DHYVE_KLOG_CTL_DISABLE		2
+#define	DHYVE_KLOG_CTL_QUERY		3
+
+#define	VM_KLOG_READ \
+	_IOWR('v', IOCNUM_KLOG_READ, struct vm_klog_read)
+#define	VM_KLOG_CTL \
+	_IOWR('v', IOCNUM_KLOG_CTL, struct vm_klog_ctl)
+
+/* dhyve: Deterministic branch-count fence */
+struct vm_det_fence {
+	int		cpuid;		/* vcpu id (filled by vcpu_ioctl) */
+	int		_pad;
+	uint64_t	target;		/* target branch count; 0 = disarm */
+};
+
+#define	VM_DET_FENCE_ARM \
+	_IOW('v', IOCNUM_DET_FENCE_ARM, struct vm_det_fence)
+
 #endif

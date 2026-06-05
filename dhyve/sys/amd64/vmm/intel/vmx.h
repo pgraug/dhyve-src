@@ -29,11 +29,14 @@
 #ifndef _VMX_H_
 #define	_VMX_H_
 
+#include <sys/time.h>
+
 #include <vm/vm.h>
 #include <vm/pmap.h>
 
 #include "vmcs.h"
 #include "x86.h"
+#include "../dhyve_klog.h"
 
 struct pmap;
 struct vmx;
@@ -105,12 +108,11 @@ struct apic_page {
 CTASSERT(sizeof(struct apic_page) == PAGE_SIZE);
 
 /* Posted Interrupt Descriptor (described in section 29.6 of the Intel SDM) */
-struct pir_desc {
-	uint64_t	pir[4];
-	uint64_t	pending;
-	uint64_t	unused[3];
-} __aligned(64);
-CTASSERT(sizeof(struct pir_desc) == 64);
+enum vmx_det_fence_kind {
+	VMX_DET_FENCE_NONE = 0,
+	VMX_DET_FENCE_USER,
+	VMX_DET_FENCE_TIMER,
+};
 
 /* Index into the 'guest_msrs[]' array */
 enum {
@@ -129,14 +131,102 @@ struct vmx_vcpu {
 	struct vcpu	*vcpu;
 	struct vmcs	*vmcs;
 	struct apic_page *apic_page;
-	struct pir_desc	*pir_desc;
 	uint64_t	guest_msrs[GUEST_MSR_NUM];
 	struct vmxctx	ctx;
 	struct vmxcap	cap;
 	struct vmxstate	state;
 	struct vm_mtrr  mtrr;
 	int		vcpuid;
+
+	/*
+	 * dhyve: Conditional branch counting for deterministic virtual
+	 * time.  We use IA32_PMC0 with BR_INST_RETIRED.CONDITIONAL to
+	 * count guest conditional branches with zero host overhead.
+	 */
+#define	PMC_MSR_COUNT	3	/* Number of PMC MSR entries (normal) */
+#define	PMC_MSR_COUNT_MAX 4	/* With fence OVF_CTRL entry */
+	struct msr_entry *pmc_msr_area;		/* VMCS MSR load/store area */
+	struct msr_entry *pmc_exit_msr_area;	/* VM-exit MSR-load area */
+	uint64_t	pmc_mask;		/* Host architectural PMC width mask */
+	uint64_t	branch_count_total;	/* Total cond branches retired */
+	uint64_t	pmc_last_count;		/* Last PMC0 value (for delta) */
+	bool		pmc_enabled;		/* PMC counting enabled */
+
+	/*
+	 * dhyve: In-kernel deterministic timekeeping.
+	 */
+	uint64_t	det_tsc_per_branch_x1000;
+	uint64_t	det_tsc_skip_offset;
+	uint64_t	det_tsc_read_offset;
+	uint64_t	det_tsc_reads_total;
+	uint64_t	det_rdtsc_last_branch;
+	uint64_t	det_rdtsc_last_rip;
+	uint64_t	det_rdtsc_last_userspace_branch;
+	uint64_t	det_rdtsc_last_userspace_flags;
+	uint64_t	det_rdtsc_batch_first_branch;
+	uint64_t	det_rdtsc_batch_first_rip;
+	uint64_t	det_rdtsc_batch_last_rip;
+	uint32_t	det_rdtsc_batch_count;
+	uint64_t	det_rdtsc_batch_start_prev_userspace_branch;
+	uint64_t	det_rdtsc_batch_start_delta_userspace;
+	uint64_t	det_rdtsc_batch_start_flags;
+	bool		det_force_next_rdtsc_userspace;
+	bool		det_rdtsc_last_timer_fired;
+	uint64_t	det_rdtsc_last_intr_flags;
+	uint16_t	det_rdtsc_last_intr_status;
+	uint32_t	det_rdtsc_last_guest_intr_block;
+
+	/*
+	 * dhyve: Host wall-clock heartbeat.
+	 */
+	struct bintime	det_heartbeat_start;	/* When det mode started */
+	uint64_t	det_heartbeat_last_sec;	/* Last emitted second */
+
+	/*
+	 * dhyve: Branch-count fences.
+	 */
+#define	DET_FENCE_SKID_BUDGET	512ULL
+#define	DET_TIMER_FENCE_SKID_BUDGET	64ULL
+	uint64_t	det_fence_user_target; /* userspace-requested target */
+	uint64_t	det_timer_fence_vtsc_target; /* next timer target in vTSC */
+	uint64_t	det_timer_fence_branch_target; /* cached branch target */
+	uint64_t	det_fence_target;	/* armed target; 0 = disarmed */
+	enum vmx_det_fence_kind det_fence_kind;
+	bool		det_fence_stepping;	/* MTF single-step phase active */
+	bool		det_fence_nmi_armed;	/* PMC countdown + LVTPC active */
+	volatile u_int	det_fence_nmi_claimed;	/* host NMI handler saw overflow */
+	uint32_t	det_fence_saved_lvtpc;	/* saved host LVTPC register */
 };
+
+static __inline bool
+vmx_det_vtsc_active(struct vmx_vcpu *vcpu)
+{
+
+	return (vcpu->pmc_enabled && vcpu->det_tsc_per_branch_x1000 != 0);
+}
+
+static __inline uint64_t
+vmx_det_branch_vtsc(struct vmx_vcpu *vcpu)
+{
+
+	return (vcpu->branch_count_total * vcpu->det_tsc_per_branch_x1000 /
+	    1000);
+}
+
+static __inline uint64_t
+vmx_det_timer_vtsc(struct vmx_vcpu *vcpu)
+{
+
+	return (vmx_det_branch_vtsc(vcpu) + vcpu->det_tsc_skip_offset);
+}
+
+static __inline uint64_t
+vmx_det_vtsc(struct vmx_vcpu *vcpu)
+{
+
+	return (vmx_det_timer_vtsc(vcpu) +
+	    vcpu->det_tsc_read_offset);
+}
 
 /* virtual machine softc */
 struct vmx {

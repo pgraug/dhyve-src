@@ -85,6 +85,7 @@ SRCS+=	vmm_host.c	\
 	vmm_lapic.c	\
 	vmm_mem_machdep.c \
 	vmm_util.c	\
+	dhyve_klog.c	\
 	x86.c
 
 .PATH: ${SRCTOP}/sys/${MACHINE}/vmm/io
@@ -102,6 +103,7 @@ SRCS+=	iommu.c		\
 .PATH: ${SRCTOP}/sys/amd64/vmm/intel
 SRCS+=	ept.c		\
 	vmcs.c		\
+	vmx_det.c	\
 	vmx_msr.c	\
 	vmx_support.S	\
 	vmx.c		\

@@ -30,6 +30,7 @@
 #ifndef _UART_BACKEND_H_
 #define	_UART_BACKEND_H_
 
+#include <stdint.h>
 #include <stdbool.h>
 
 #include "mevent.h"
@@ -43,6 +44,7 @@ int	uart_rxfifo_numchars(struct uart_softc *sc);
 int	uart_rxfifo_putchar(struct uart_softc *sc, uint8_t ch, bool loopback);
 void	uart_rxfifo_reset(struct uart_softc *sc, int size);
 int	uart_rxfifo_size(struct uart_softc *sc);
+bool	uart_backend_is_deterministic(struct uart_softc *sc);
 #ifdef BHYVE_SNAPSHOT
 int	uart_rxfifo_snapshot(struct uart_softc *sc,
 	    struct vm_snapshot_meta *meta);

@@ -42,15 +42,20 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sysexits.h>
 #include <termios.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "debug.h"
+#include "dhyve_log.h"
+#include "director_runtime.h"
 #include "mevent.h"
 #include "uart_backend.h"
+#include "uart_backend_det.h"
 
 struct ttyfd {
 	bool	opened;
@@ -74,6 +79,7 @@ struct uart_softc {
 	struct fifo	rxfifo;
 	struct mevent	*mev;
 	pthread_mutex_t mtx;
+	struct det_uart_softc *det;	/* Deterministic backend (if used) */
 };
 
 struct uart_socket_softc {
@@ -140,6 +146,14 @@ uart_rxfifo_getchar(struct uart_softc *sc)
 {
 	struct fifo *fifo;
 	int c, error, wasfull;
+	uint8_t ch;
+
+	/* Deterministic mode: read from det_uart */
+	if (sc->det != NULL) {
+		if (det_uart_read(sc->det, &ch) == 1)
+			return ((int)ch);
+		return (-1);
+	}
 
 	wasfull = 0;
 	fifo = &sc->rxfifo;
@@ -163,6 +177,10 @@ uart_rxfifo_getchar(struct uart_softc *sc)
 int
 uart_rxfifo_numchars(struct uart_softc *sc)
 {
+	/* Deterministic mode: use det_uart for character count */
+	if (sc->det != NULL)
+		return ((int)det_uart_rx_avail(sc->det));
+
 	return (sc->rxfifo.num);
 }
 
@@ -221,9 +239,14 @@ uart_rxfifo_putchar(struct uart_softc *sc, uint8_t ch, bool loopback)
 {
 	if (loopback) {
 		return (rxfifo_putchar(sc, ch));
+	} else if (sc->det != NULL) {
+		/* Deterministic mode: use det_uart for TX */
+		return (det_uart_write(sc->det, ch) == 1 ? 0 : -1);
 	} else if (sc->tty.opened) {
+		int ret;
 		/* write returning -1 means disconnected. */
-		if (ttywrite(&sc->tty, ch) == -1 && sc->tty.is_socket)
+		ret = ttywrite(&sc->tty, ch);
+		if (ret == -1 && sc->tty.is_socket)
 			uart_tcp_disconnect(sc);
 		return (0);
 	} else {
@@ -243,6 +266,13 @@ uart_rxfifo_reset(struct uart_softc *sc, int size)
 	fifo = &sc->rxfifo;
 	bzero(fifo, sizeof(struct fifo));
 	fifo->size = size;
+
+	/*
+	 * Deterministic mode: no flush needed, RX queue is managed
+	 * by the controller via det_uart_inject_char().
+	 */
+	if (sc->det != NULL)
+		return;
 
 	if (sc->tty.opened) {
 		/*
@@ -267,6 +297,13 @@ int
 uart_rxfifo_size(struct uart_softc *sc __unused)
 {
 	return (FIFOSZ);
+}
+
+bool
+uart_backend_is_deterministic(struct uart_softc *sc)
+{
+
+	return (sc->det != NULL);
 }
 
 #ifdef BHYVE_SNAPSHOT
@@ -518,8 +555,56 @@ uart_init(void)
 		return (NULL);
 
 	pthread_mutex_init(&sc->mtx, NULL);
+	sc->det = NULL;
 
 	return (sc);
+}
+
+/*
+ * Deterministic backend for reproducible simulation testing.
+ */
+
+static void
+uart_det_line_cb(const char *line, size_t len __unused, void *param)
+{
+	FILE *fp = param;
+
+	if (fp != NULL) {
+		fprintf(fp, "%s\n", line);
+		fflush(fp);
+	}
+
+	director_runtime_check_log_patterns(line);
+}
+
+static int
+uart_det_backend(struct uart_softc *sc,
+    void (*drain)(int, enum ev_type, void *), void *arg)
+{
+	const char *log_path;
+	FILE *fp;
+
+	sc->det = det_uart_init();
+	if (sc->det == NULL)
+		return (-1);
+
+	if (det_uart_open(sc->det, drain, arg) != 0) {
+		det_uart_cleanup(sc->det);
+		sc->det = NULL;
+		return (-1);
+	}
+
+	log_path = get_config_value("dhyve.director.uart_log");
+	if (log_path != NULL) {
+		fp = fopen(log_path, "w");
+		if (fp != NULL) {
+			det_uart_set_line_callback(sc->det,
+			    uart_det_line_cb, fp);
+		}
+	}
+
+	sc->tty.opened = true;
+	return (0);
 }
 
 int
@@ -528,7 +613,9 @@ uart_tty_open(struct uart_softc *sc, const char *path,
 {
 	int retval;
 
-	if (strcmp("stdio", path) == 0)
+	if (strcmp("det", path) == 0)
+		retval = uart_det_backend(sc, drain, arg);
+	else if (strcmp("stdio", path) == 0)
 		retval = uart_stdio_backend(sc);
 	else if (strncmp("tcp", path, 3) == 0)
 		retval = uart_tcp_backend(sc, path, drain, arg);
@@ -539,7 +626,7 @@ uart_tty_open(struct uart_softc *sc, const char *path,
 	 * A connection-oriented protocol should wait for a connection,
 	 * so it may not listen to anything during initialization.
 	 */
-	if (retval == 0 && !sc->tty.is_socket) {
+	if (retval == 0 && sc->det == NULL && !sc->tty.is_socket) {
 		ttyopen(&sc->tty);
 		sc->mev = mevent_add(sc->tty.rfd, EVF_READ, drain, arg);
 		assert(sc->mev != NULL);

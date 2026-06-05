@@ -48,6 +48,7 @@
 #include "vmm_lapic.h"
 #include "vioapic.h"
 #include "vatpic.h"
+#include "dhyve_klog.h"
 
 static MALLOC_DEFINE(M_VATPIC, "atpic", "bhyve virtual atpic (8259)");
 
@@ -262,6 +263,8 @@ vatpic_notify_intr(struct vatpic *vatpic)
 		atpic->intr_raised = true;
 		lapic_set_local_intr(vatpic->vm, NULL, APIC_LVT_LINT0);
 		vioapic_pulse_irq(vatpic->vm, 0);
+		DHYVE_KLOG_PIC_NOTIFY(vatpic->vm, -1, 0, pin,
+		    atpic->irq_base + pin);
 	} else {
 		VATPIC_CTR3(vatpic, "atpic master no eligible interrupts "
 		    "(imr 0x%x irr 0x%x isr 0x%x)",
@@ -445,11 +448,13 @@ vatpic_set_pinstate(struct vatpic *vatpic, int pin, bool newstate)
 		/* rising edge or level */
 		VATPIC_CTR1(vatpic, "atpic pin%d: asserted", pin);
 		atpic->request |= (1 << (pin & 0x7));
+		DHYVE_KLOG_PIC_IRQ(vatpic->vm, -1, 0, pin, 1);
 	} else if (oldcnt == 1 && newcnt == 0) {
 		/* falling edge */
 		VATPIC_CTR1(vatpic, "atpic pin%d: deasserted", pin);
 		if (level)
 			atpic->request &= ~(1 << (pin & 0x7));
+		DHYVE_KLOG_PIC_IRQ(vatpic->vm, -1, 0, pin, 0);
 	} else {
 		VATPIC_CTR3(vatpic, "atpic pin%d: %s, ignored, acnt %d",
 		    pin, newstate ? "asserted" : "deasserted", newcnt);
@@ -607,6 +612,8 @@ vatpic_intr_accepted(struct vm *vm, int vector)
 	VATPIC_LOCK(vatpic);
 
 	pin = vector & 0x7;
+
+	DHYVE_KLOG_PIC_EOI(vm, -1, 0, vector);
 
 	if ((vector & ~0x7) == vatpic->atpic[1].irq_base) {
 		vatpic_pin_accepted(&vatpic->atpic[1], pin);
@@ -818,6 +825,8 @@ vatpic_snapshot(struct vatpic *vatpic, struct vm_snapshot_meta *meta)
 	int ret;
 	int i;
 	struct atpic *atpic;
+
+	ret = 0;
 
 	for (i = 0; i < nitems(vatpic->atpic); i++) {
 		atpic = &vatpic->atpic[i];

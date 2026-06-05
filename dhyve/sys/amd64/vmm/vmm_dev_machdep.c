@@ -33,6 +33,7 @@
 #include <sys/conf.h>
 #include <sys/libkern.h>
 #include <sys/ioccom.h>
+#include <sys/malloc.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/proc.h>
@@ -52,11 +53,15 @@
 
 #include "vmm_lapic.h"
 #include "vmm_mem.h"
+#include "intel/ept.h"
 #include "io/ppt.h"
 #include "io/vatpic.h"
 #include "io/vioapic.h"
 #include "io/vhpet.h"
 #include "io/vrtc.h"
+
+#include "dhyve_klog.h"
+#include "vmx_det.h"
 
 #ifdef COMPAT_FREEBSD13
 struct vm_stats_13 {
@@ -164,6 +169,13 @@ const struct vmmdev_ioctl vmmdev_machdep_ioctls[] = {
 	VMMDEV_IOCTL(VM_RTC_WRITE, 0),
 	VMMDEV_IOCTL(VM_RTC_GETTIME, 0),
 	VMMDEV_IOCTL(VM_RTC_SETTIME, 0),
+
+	/* dhyve: Kernel log ring buffer */
+	VMMDEV_IOCTL(VM_KLOG_READ, 0),
+	VMMDEV_IOCTL(VM_KLOG_CTL, 0),
+
+	/* dhyve: Deterministic branch-count fence */
+	VMMDEV_IOCTL(VM_DET_FENCE_ARM, VMMDEV_IOCTL_LOCK_ONE_VCPU),
 };
 const size_t vmmdev_machdep_ioctl_count = nitems(vmmdev_machdep_ioctls);
 
@@ -496,6 +508,102 @@ vmmdev_machdep_ioctl(struct vm *vm, struct vcpu *vcpu, u_long cmd, caddr_t data,
 	case VM_RESTART_INSTRUCTION:
 		error = vm_restart_instruction(vcpu);
 		break;
+	/*
+	 * dhyve: Kernel log ring buffer ioctls.
+	 */
+	case VM_KLOG_READ: {
+		struct vm_klog_read *klr;
+		struct dhyve_klog *klog;
+		struct dhyve_klog_entry *kbuf;
+		uint32_t nread, overflow;
+
+		klr = (struct vm_klog_read *)data;
+		klog = vm_get_klog(vm);
+		error = 0;
+
+		if (klog == NULL || klr->max_entries == 0) {
+			klr->num_entries = 0;
+			klr->overflow = 0;
+			klr->watermark = 0;
+			break;
+		}
+
+		/*
+		 * Allocate a kernel bounce buffer for the read.
+		 * Limit to 8192 entries per call to bound memory use.
+		 */
+		if (klr->max_entries > 8192)
+			klr->max_entries = 8192;
+
+		kbuf = malloc(klr->max_entries *
+		    sizeof(struct dhyve_klog_entry), M_TEMP,
+		    M_WAITOK);
+
+		nread = dhyve_klog_read(klog, kbuf, klr->max_entries,
+		    &overflow);
+
+		if (nread > 0) {
+			error = copyout(kbuf, (void *)(uintptr_t)klr->buf,
+			    nread * sizeof(struct dhyve_klog_entry));
+		}
+
+		free(kbuf, M_TEMP);
+
+		if (error == 0) {
+			klr->num_entries = nread;
+			klr->overflow = overflow;
+			klr->watermark =
+			    dhyve_klog_watermark(klog) ? 1 : 0;
+		}
+		break;
+	}
+	case VM_KLOG_CTL: {
+		struct vm_klog_ctl *klc;
+		struct dhyve_klog *klog;
+
+		klc = (struct vm_klog_ctl *)data;
+		klog = vm_get_klog(vm);
+		error = 0;
+
+		if (klog == NULL) {
+			error = ENXIO;
+			break;
+		}
+
+		switch (klc->cmd) {
+		case DHYVE_KLOG_CTL_ENABLE:
+			klog->enabled = true;
+			klc->result = 1;
+			break;
+		case DHYVE_KLOG_CTL_DISABLE:
+			klog->enabled = false;
+			klc->result = 0;
+			break;
+		case DHYVE_KLOG_CTL_QUERY:
+			klc->result = klog->enabled ? 1 : 0;
+			break;
+		default:
+			error = EINVAL;
+			break;
+		}
+		break;
+	}
+	/*
+	 * dhyve: Deterministic branch-count fence.
+	 */
+	case VM_DET_FENCE_ARM: {
+		struct vm_det_fence *fence;
+
+		fence = (struct vm_det_fence *)data;
+		printf("dhyve ioctl VM_DET_FENCE_ARM: target=%lu vcpu=%p\n",
+		    fence->target, vcpu);
+		if (fence->target == 0)
+			vmx_det_fence_disarm(vcpu);
+		else
+			error = vmx_det_fence_arm(vcpu, fence->target);
+		printf("dhyve ioctl VM_DET_FENCE_ARM: done error=%d\n", error);
+		break;
+	}
 #ifdef BHYVE_SNAPSHOT
 	case VM_SNAPSHOT_REQ:
 		snapshot_meta = (struct vm_snapshot_meta *)data;

@@ -45,12 +45,16 @@
 #include "ioapic.h"
 #include "inout.h"
 #include "kernemu_dev.h"
+#include "linux_loader.h"
 #include "mptbl.h"
 #include "pci_emul.h"
 #include "pci_irq.h"
 #include "pci_lpc.h"
+#include "pmem_image.h"
 #include "rtc.h"
 #include "smbiostbl.h"
+#include "det_rand.h"
+#include "vtime.h"
 #include "xmsr.h"
 
 void
@@ -61,6 +65,7 @@ bhyve_init_config(void)
 	/* Set default values prior to option parsing. */
 	set_config_bool("acpi_tables", true);
 	set_config_bool("acpi_tables_in_memory", true);
+	set_config_bool("deterministic.enabled", true);
 	set_config_value("memory.size", "256M");
 	set_config_bool("x86.strictmsr", true);
 	set_config_bool("x86.verbosemsr", false);
@@ -75,7 +80,7 @@ bhyve_usage(int code)
 	progname = getprogname();
 
 	fprintf(stderr,
-	    "Usage: %s [-aCDeHhPSuWwxY]\n"
+	    "Usage: %s [-aCDeHhPSuWwxYZ]\n"
 	    "       %*s [-c [[cpus=]numcpus][,sockets=n][,cores=n][,threads=n]]\n"
 	    "       %*s [-G port] [-k config_file] [-l lpc] [-m mem] [-o var=value]\n"
 	    "       %*s [-p vcpu:hostcpu] [-r file] [-s pci] [-U uuid] vmname\n"
@@ -105,7 +110,8 @@ bhyve_usage(int code)
 	    "       -W: force virtio to use single-vector MSI\n"
 	    "       -w: ignore unimplemented MSRs\n"
 	    "       -x: local APIC is in x2APIC mode\n"
-	    "       -Y: disable MPtable generation\n",
+	    "       -Y: disable MPtable generation\n"
+	    "       -Z: no-op (deterministic mode is always enabled)\n",
 	    progname, (int)strlen(progname), "", (int)strlen(progname), "",
 	    (int)strlen(progname), "");
 	exit(code);
@@ -118,9 +124,9 @@ bhyve_optparse(int argc, char **argv)
 	int c;
 
 #ifdef BHYVE_SNAPSHOT
-	optstr = "aehuwxACDHIPSWYk:f:o:p:G:c:s:m:n:l:K:U:r:";
+	optstr = "aehuwxACDHIMPSWYZk:f:o:p:G:c:s:m:n:l:K:U:r:";
 #else
-	optstr = "aehuwxACDHIPSWYk:f:o:p:G:c:s:m:n:l:K:U:";
+	optstr = "aehuwxACDHIMPSWYZk:f:o:p:G:c:s:m:n:l:K:U:";
 #endif
 	while ((c = getopt(argc, argv, optstr)) != -1) {
 		switch (c) {
@@ -247,6 +253,9 @@ bhyve_optparse(int argc, char **argv)
 		case 'Y':
 			set_config_bool("x86.mptable", false);
 			break;
+		case 'Z':
+			/* Deterministic mode is now always enabled. */
+			break;
 		case 'h':
 			bhyve_usage(0);
 		default:
@@ -307,6 +316,44 @@ bhyve_init_vcpu(struct vcpu *vcpu)
 
 	err = vm_set_capability(vcpu, VM_CAP_IPI_EXIT, 1);
 	assert(err == 0);
+
+	/*
+	 * In deterministic mode, trap RDTSC/RDTSCP instructions to
+	 * return virtual time instead of real hardware TSC.
+	 */
+	err = vm_get_capability(vcpu, VM_CAP_RDTSC_EXIT, &tmp);
+	if (err < 0) {
+		EPRINTLN("RDTSC exit not supported, required for deterministic mode");
+		exit(4);
+	}
+	err = vm_set_capability(vcpu, VM_CAP_RDTSC_EXIT, 1);
+	assert(err == 0);
+
+	/*
+	 * Also trap RDRAND/RDSEED for deterministic RNG.
+	 * On older CPUs (pre-Broadwell) RDRAND exiting may
+	 * not be supported; warn but continue.
+	 */
+	err = vm_get_capability(vcpu, VM_CAP_RDRAND_EXIT, &tmp);
+	if (err < 0) {
+		EPRINTLN("WARNING: RDRAND exit not supported by CPU; guest RDRAND will be non-deterministic");
+	} else {
+		err = vm_set_capability(vcpu, VM_CAP_RDRAND_EXIT, 1);
+		assert(err == 0);
+	}
+
+	/*
+	 * Enable HLT exiting so the kernel can intercept
+	 * guest HLT and fast-forward the deterministic
+	 * branch counter to the next timer target.
+	 */
+	err = vm_get_capability(vcpu, VM_CAP_HALT_EXIT, &tmp);
+	if (err < 0) {
+		EPRINTLN("HLT exit not supported, required for deterministic mode");
+		exit(4);
+	}
+	err = vm_set_capability(vcpu, VM_CAP_HALT_EXIT, 1);
+	assert(err == 0);
 }
 
 void
@@ -315,7 +362,15 @@ bhyve_start_vcpu(struct vcpu *vcpu, bool bsp)
 	int error;
 
 	if (bsp) {
-		if (bootrom_boot()) {
+		if (linux_boot()) {
+			/*
+			 * Linux direct boot: CPU state was already set up
+			 * by load_linux_kernel() / linux_setup_gdt_and_regs().
+			 * Unrestricted guest mode was also enabled there.
+			 * Do not call vcpu_reset() as it would overwrite
+			 * the 32-bit protected mode state with real mode.
+			 */
+		} else if (bootrom_boot()) {
 			error = vm_set_capability(vcpu,
 			    VM_CAP_UNRESTRICTED_GUEST, 1);
 			if (error != 0) {
@@ -358,9 +413,87 @@ bhyve_init_platform(struct vmctx *ctx, struct vcpu *bsp __unused)
 	error = e820_init(ctx);
 	if (error != 0)
 		return (error);
-	error = bootrom_loadrom(ctx);
-	if (error != 0)
-		return (error);
+
+	/*
+	 * Linux direct kernel boot: if linux.kernel is configured,
+	 * load the bzImage and set up CPU state directly instead of
+	 * using a bootrom.
+	 */
+	#ifdef BHYVE_SNAPSHOT
+	if (restore_file != NULL) {
+		/*
+		 * Snapshot restore will rehydrate CPU/device/kernel state from the
+		 * checkpoint. Avoid re-running the direct-boot or bootrom loader.
+		 */
+	} else
+	#endif
+	if (linux_boot()) {
+		const char *kernel, *initrd, *cmdline;
+		bool need_numa_balancing;
+		bool need_trust_cpu;
+		char *linux_cmdline;
+		char *pmem_cmdline;
+
+		kernel = get_config_value("linux.kernel");
+		initrd = get_config_value("linux.initrd");
+		cmdline = get_config_value("linux.cmdline");
+
+		linux_cmdline = NULL;
+		need_trust_cpu = (cmdline == NULL ||
+		    strstr(cmdline, "random.trust_cpu=") == NULL);
+		need_numa_balancing = (cmdline == NULL ||
+		    strstr(cmdline, "numa_balancing=") == NULL);
+		if (cmdline == NULL)
+			cmdline = "";
+		if (need_trust_cpu || need_numa_balancing) {
+			if (asprintf(&linux_cmdline, "%s%s%s%s%s",
+			    cmdline,
+			    cmdline[0] != '\0' ? " " : "",
+			    need_trust_cpu ?
+			    "random.trust_cpu=off random.trust_bootloader=off" : "",
+			    need_trust_cpu && need_numa_balancing ? " " : "",
+			    need_numa_balancing ? "numa_balancing=disable" : "") < 0)
+				return (ENOMEM);
+			cmdline = linux_cmdline;
+		}
+
+		pmem_cmdline = pmem_append_memmap_cmdline(cmdline);
+		if (pmem_cmdline != NULL)
+			cmdline = pmem_cmdline;
+
+		error = load_linux_kernel(ctx, bsp, kernel, initrd, cmdline);
+		free(linux_cmdline);
+		free(pmem_cmdline);
+		if (error != 0)
+			return (error);
+	} else {
+		error = bootrom_loadrom(ctx);
+		if (error != 0)
+			return (error);
+	}
+
+	/*
+	 * Initialize virtual time for deterministic mode.
+	 * This must happen before any vCPU starts running.
+	 */
+	{
+		const char *seed_str;
+		uint64_t seed;
+
+		vtime_init(&vtime_global, 0);
+
+		/*
+		 * Initialize deterministic RNG with configurable seed.
+		 * Default seed is 0 for reproducibility.
+		 */
+		seed_str = get_config_value("deterministic.seed");
+		if (seed_str != NULL) {
+			seed = strtoull(seed_str, NULL, 0);
+		} else {
+			seed = 0;
+		}
+		det_rand_init(&det_rand_global, seed);
+	}
 
 	return (0);
 }

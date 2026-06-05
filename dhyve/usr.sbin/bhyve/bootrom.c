@@ -130,6 +130,23 @@ init_bootrom(struct vmctx *ctx)
 	gpa_alloctop = highmem - 1;
 }
 
+/*
+ * Map a guest physical address in the bootrom region to a host pointer.
+ * Returns NULL if the GPA is not within the bootrom region.
+ */
+void *
+bootrom_map_gpa(uint64_t gpa, size_t len)
+{
+
+	if (romptr == NULL)
+		return (NULL);
+	if (gpa < gpa_base || gpa > gpa_base + BOOTROM_SIZE - 1)
+		return (NULL);
+	if (gpa + len > gpa_base + BOOTROM_SIZE)
+		return (NULL);
+	return (romptr + (gpa - gpa_base));
+}
+
 int
 bootrom_alloc(struct vmctx *ctx, size_t len, int prot, int flags,
     char **region_out, uint64_t *gpa_out)

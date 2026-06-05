@@ -66,6 +66,39 @@ SYSCTL_INT(_hw_vmm_topology, OID_AUTO, cpuid_leaf_b, CTLFLAG_RDTUN,
     &cpuid_leaf_b, 0, NULL);
 
 /*
+ * dhyve: Deterministic CPUID feature masks.
+ * These masks are applied on top of host passthrough, so features
+ * not supported by the host hardware are never advertised.
+ */
+
+/* Leaf 1 EDX: basic feature flags */
+#define	DET_CPUID1_EDX_MASK (					\
+	CPUID_FPU | CPUID_VME | CPUID_DE | CPUID_PSE |		\
+	CPUID_TSC | CPUID_MSR | CPUID_PAE | CPUID_MCE |	\
+	CPUID_CX8 | CPUID_APIC | CPUID_SEP | CPUID_MTRR |	\
+	CPUID_PGE | CPUID_MCA | CPUID_CMOV | CPUID_PAT |	\
+	CPUID_PSE36 | CPUID_CLFSH | CPUID_MMX | CPUID_FXSR |	\
+	CPUID_SSE | CPUID_SSE2 | CPUID_SS | CPUID_HTT |	\
+	CPUID_PBE)
+
+/* Leaf 1 ECX: extended feature flags */
+#define	DET_CPUID1_ECX_MASK (					\
+	CPUID2_SSE3 | CPUID2_PCLMULQDQ | CPUID2_DTES64 |	\
+	CPUID2_DS_CPL | CPUID2_SSSE3 | CPUID2_SDBG |		\
+	CPUID2_FMA | CPUID2_CX16 | CPUID2_XTPR |		\
+	CPUID2_PCID | CPUID2_DCA | CPUID2_SSE41 |		\
+	CPUID2_SSE42 | CPUID2_MOVBE | CPUID2_POPCNT |		\
+	CPUID2_AESNI | CPUID2_XSAVE | CPUID2_AVX |		\
+	CPUID2_F16C | CPUID2_HV)
+
+/* Leaf 7 subleaf 0 EBX: structured extended features */
+#define	DET_CPUID7_EBX_MASK (					\
+	CPUID_STDEXT_FSGSBASE | CPUID_STDEXT_BMI1 |		\
+	CPUID_STDEXT_AVX2 | CPUID_STDEXT_BMI2 |		\
+	CPUID_STDEXT_ERMS | CPUID_STDEXT_INVPCID |		\
+	CPUID_STDEXT_AVX512F | CPUID_STDEXT_AVX512CD)
+
+/*
  * Compute ceil(log2(x)).  Returns -1 if x is zero.
  */
 static __inline int
@@ -83,9 +116,9 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 	int vcpu_id = vcpu_vcpuid(vcpu);
 	const struct xsave_limits *limits;
 	uint64_t cr4;
-	int error, enable_invpcid, enable_rdpid, enable_rdtscp, level,
-	    width, x2apic_id;
-	unsigned int func, regs[4], logical_cpus, param;
+	int error, enable_invpcid, enable_rdpid, enable_rdtsc_exit,
+	    enable_rdtscp, level, width, x2apic_id;
+	unsigned int func, regs[4], logical_cpus, param, guest_cpu_high;
 	enum x2apic_state x2apic_state;
 	uint16_t cores, maxcpus, sockets, threads;
 
@@ -99,17 +132,32 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 	VCPU_CTR2(vm, vcpu_id, "cpuid %#x,%#x", func, param);
 
 	/*
+	 * dhyve: Check if deterministic mode is enabled.
+	 */
+	error = vm_get_capability(vcpu, VM_CAP_RDTSC_EXIT,
+	    &enable_rdtsc_exit);
+	if (error != 0)
+		enable_rdtsc_exit = 0;
+
+	/*
 	 * Requests for invalid CPUID levels should map to the highest
 	 * available level instead.
+	 *
+	 * For standard leaves, advertise at least leaf 0x16 (Processor
+	 * Frequency Information) so that guests can query CPU frequency
+	 * via CPUID instead of slow PIT calibration loops, even when
+	 * the host CPU doesn't natively support leaf 0x16.
 	 */
+	guest_cpu_high = (cpu_high > CPUID_0000_0016) ?
+	    cpu_high : CPUID_0000_0016;
 	if (cpu_exthigh != 0 && func >= 0x80000000) {
 		if (func > cpu_exthigh)
 			func = cpu_exthigh;
 	} else if (func >= CPUID_VM_SIGNATURE) {
 		if (func > CPUID_VM_HIGH)
 			func = CPUID_VM_HIGH;
-	} else if (func > cpu_high) {
-		func = cpu_high;
+	} else if (func > guest_cpu_high) {
+		func = guest_cpu_high;
 	}
 
 	/*
@@ -121,7 +169,6 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 		/*
 		 * Pass these through to the guest
 		 */
-		case CPUID_0000_0000:
 		case CPUID_0000_0002:
 		case CPUID_0000_0003:
 		case CPUID_8000_0000:
@@ -130,6 +177,18 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 		case CPUID_8000_0004:
 		case CPUID_8000_0006:
 			cpuid_count(func, param, regs);
+			break;
+
+		case CPUID_0000_0000:
+			/*
+			 * CPUID leaf 0: max standard leaf and vendor
+			 * string.  Pass through from host, but ensure
+			 * the max leaf is at least 0x16 so guests can
+			 * query processor frequency information.
+			 */
+			cpuid_count(func, param, regs);
+			if (regs[0] < CPUID_0000_0016)
+				regs[0] = CPUID_0000_0016;
 			break;
 		case CPUID_8000_0008:
 			cpuid_count(func, param, regs);
@@ -225,8 +284,13 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 			 * migrates across physical cpus. But at least
 			 * it should discourage the guest from using the
 			 * TSC to keep track of time.
+			 *
+			 * dhyve: In deterministic mode we always advertise
+			 * invariant TSC since we fully control the TSC
+			 * value returned to the guest.
 			 */
-			if (tsc_is_invariant && smp_tsc)
+			if (enable_rdtsc_exit ||
+			    (tsc_is_invariant && smp_tsc))
 				regs[3] |= AMDPM_TSC_INVARIANT;
 			break;
 
@@ -394,6 +458,18 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 			regs[1] &= ~CPUID_HTT_CORES;
 			regs[1] |= (logical_cpus & 0xff) << 16;
 			regs[3] |= CPUID_HTT;
+
+			/*
+			 * dhyve: In deterministic mode, restrict features
+			 * to the safe set.  Applied after all other
+			 * modifications so topology/MCA/MTRR bits are
+			 * preserved by inclusion in the masks.
+			 */
+			if (enable_rdtsc_exit) {
+				regs[2] &= DET_CPUID1_ECX_MASK |
+				    CPUID2_X2APIC | CPUID2_OSXSAVE;
+				regs[3] &= DET_CPUID1_EDX_MASK;
+			}
 			break;
 
 		case CPUID_0000_0004:
@@ -464,6 +540,18 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 				    VM_CAP_ENABLE_INVPCID, &enable_invpcid);
 				if (error == 0 && enable_invpcid)
 					regs[1] |= CPUID_STDEXT_INVPCID;
+
+				/*
+				 * dhyve: In deterministic mode, apply a
+				 * tighter mask that excludes TSX (HLE/RTM),
+				 * RDSEED (intercepted), SHA, and excess
+				 * AVX512 variants.
+				 */
+				if (enable_rdtsc_exit) {
+					regs[1] &= DET_CPUID7_EBX_MASK;
+					regs[2] = 0;
+					regs[3] = 0;
+				}
 			}
 			break;
 
@@ -603,6 +691,27 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 			regs[0] = 0;
 			regs[1] = 0;
 			regs[2] = 0;
+			regs[3] = 0;
+			break;
+
+		case CPUID_0000_0016:
+			/*
+			 * Processor Frequency Information (Intel SDM).
+			 *
+			 * Report the virtual TSC frequency (2 GHz) so
+			 * that guests can determine CPU speed via CPUID
+			 * without falling back to slow PIT calibration
+			 * loops.  This is synthesized even on host CPUs
+			 * that don't support leaf 0x16 (pre-Skylake).
+			 *
+			 * EAX: Processor Base Frequency (MHz)
+			 * EBX: Maximum Frequency (MHz)
+			 * ECX: Bus (Reference) Frequency (MHz)
+			 * EDX: Reserved
+			 */
+			regs[0] = 2000;	/* 2 GHz base */
+			regs[1] = 2000;	/* 2 GHz max */
+			regs[2] = 100;	/* 100 MHz bus */
 			regs[3] = 0;
 			break;
 

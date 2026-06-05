@@ -60,6 +60,13 @@ rtc_time(void)
 	struct tm tm;
 	time_t t;
 
+	/*
+	 * dhyve: In deterministic mode, use a fixed base time so RTC
+	 * readings are reproducible across runs.
+	 * 1735689600 = 2025-01-01 00:00:00 UTC.
+	 */
+	return (1735689600);
+
 	time(&t);
 	if (get_config_bool_default("rtc.use_localtime", true)) {
 		localtime_r(&t, &tm);

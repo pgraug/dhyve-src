@@ -48,6 +48,13 @@ int vrtc_addr_handler(struct vm *vm, bool in, int port, int bytes,
 int vrtc_data_handler(struct vm *vm, bool in, int port, int bytes,
     uint32_t *val);
 
+void vrtc_update_det_tsc(struct vrtc *vrtc, uint64_t vtsc);
+bool vrtc_det_timer_check(struct vrtc *vrtc, uint64_t vtsc);
+uint64_t vrtc_det_timer_target(struct vrtc *vrtc);
+void vrtc_det_timer_state(struct vrtc *vrtc, uint64_t *vtsc,
+    uint64_t *target, uint64_t *period, uint8_t *reg_a,
+    uint8_t *reg_b, uint8_t *reg_c);
+
 #ifdef BHYVE_SNAPSHOT
 int vrtc_snapshot(struct vrtc *vrtc, struct vm_snapshot_meta *meta);
 #endif

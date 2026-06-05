@@ -98,6 +98,7 @@ _Static_assert(sizeof(GDB_BP_INSTR) == GDB_BP_SIZE,
     "GDB_BP_INSTR has wrong size");
 
 static void gdb_resume_vcpus(void);
+static void gdb_suspend_vcpus(void);
 static void check_command(int fd);
 
 static struct mevent *read_event, *write_event;
