@@ -1,0 +1,156 @@
+# Necessity: NOT required for determinism. Diagnostic breadcrumbs for divergence correlation.
+# Speed-up: No.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@local>
+Date: Tue, 17 Mar 2026 00:00:00 +0000
+Subject: [PATCH] x86/boot: Add decompressor inflate breadcrumbs for dhyve
+
+Emit a small number of port 0x80 breadcrumbs from the compressed-kernel
+inflate state machine so dhyve can correlate the first timer-preempted
+decompressor divergence with specific zlib inflate states.
+
+Signed-off-by: OpenCode <opencode@local>
+---
+ arch/x86/boot/compressed/misc.c | 31 +++++++++++++++++++++++++++++++
+ lib/zlib_inflate/inffast.c | 12 ++++++++++++
+ lib/zlib_inflate/inflate.c | 10 ++++++++++
+ 3 files changed, 53 insertions(+), 0 deletions(-)
+
+--- a/arch/x86/boot/compressed/misc.c
++++ b/arch/x86/boot/compressed/misc.c
+@@ -60,6 +60,37 @@
+ /* These might be accessed before .bss is cleared, so use .data instead. */
+ static int lines __section(".data");
+ static int cols __section(".data");
++static int dhyve_inflate_len_bc_count __section(".data");
++static int dhyve_inflate_fast_bc_count __section(".data");
++static int dhyve_inflate_dist_bc_count __section(".data");
++static int dhyve_inflate_match_bc_count __section(".data");
++static int dhyve_inflate_fast_lit_bc_count __section(".data");
++static int dhyve_inflate_fast_word_bc_count __section(".data");
++static int dhyve_inflate_fast_tail_bc_count __section(".data");
++
++static __always_inline void
++dhyve_inflate_bc(u8 tag, int *count, int limit)
++{
++	if (*count >= limit)
++		return;
++	(*count)++;
++	outb(tag, 0x80);
++}
++
++#define DHYVE_INFLATE_BC_LEN() \
++	dhyve_inflate_bc(0xe1, &dhyve_inflate_len_bc_count, 64)
++#define DHYVE_INFLATE_BC_FAST() \
++	dhyve_inflate_bc(0xe2, &dhyve_inflate_fast_bc_count, 64)
++#define DHYVE_INFLATE_BC_DIST() \
++	dhyve_inflate_bc(0xe3, &dhyve_inflate_dist_bc_count, 64)
++#define DHYVE_INFLATE_BC_MATCH() \
++	dhyve_inflate_bc(0xe4, &dhyve_inflate_match_bc_count, 64)
++#define DHYVE_INFLATE_BC_FAST_LIT() \
++	dhyve_inflate_bc(0xe5, &dhyve_inflate_fast_lit_bc_count, 64)
++#define DHYVE_INFLATE_BC_FAST_WORD() \
++	dhyve_inflate_bc(0xe6, &dhyve_inflate_fast_word_bc_count, 64)
++#define DHYVE_INFLATE_BC_FAST_TAIL() \
++	dhyve_inflate_bc(0xe7, &dhyve_inflate_fast_tail_bc_count, 64)
+ 
+ #ifdef CONFIG_KERNEL_GZIP
+ #include "../../../../lib/decompress_inflate.c"
+--- a/lib/zlib_inflate/inffast.c
++++ b/lib/zlib_inflate/inffast.c
+@@ -7,6 +7,12 @@
+ #include "inftrees.h"
+ #include "inflate.h"
+ #include "inffast.h"
++
++#ifndef DHYVE_INFLATE_BC_FAST_LIT
++#define DHYVE_INFLATE_BC_FAST_LIT() do { } while (0)
++#define DHYVE_INFLATE_BC_FAST_WORD() do { } while (0)
++#define DHYVE_INFLATE_BC_FAST_TAIL() do { } while (0)
++#endif
+ 
+ #ifndef ASMINF
+ 
+@@ -129,6 +135,7 @@
+         bits -= op;
+         op = (unsigned)(this.op);
+         if (op == 0) {                          /* literal */
++            DHYVE_INFLATE_BC_FAST_LIT();
+             *out++ = (unsigned char)(this.val);
+         }
+         else if (op & 16) {                     /* length base */
+@@ -244,6 +251,7 @@
+ 		    /* minimum length is three */
+ 		    /* Align out addr */
+ 		    if (!((long)(out - 1) & 1)) {
++			DHYVE_INFLATE_BC_FAST_TAIL();
+ 			*out++ = *from++;
+ 			len--;
+ 		    }
+@@ -254,6 +262,7 @@
+ 			sfrom = (unsigned short *)(from);
+ 			loops = len >> 1;
+ 			do {
++			    DHYVE_INFLATE_BC_FAST_WORD();
+ 			    if (IS_ENABLED(CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS))
+ 				*sout++ = *sfrom++;
+ 			    else
+@@ -273,11 +282,14 @@
+ 				pat16 = mm.us;
+ 			}
+ 			loops = len >> 1;
++			DHYVE_INFLATE_BC_FAST_WORD();
+ 			do
+ 			    *sout++ = pat16;
+ 			while (--loops);
+ 			out = (unsigned char *)sout;
+ 		    }
++		    if (len & 1)
++			DHYVE_INFLATE_BC_FAST_TAIL();
+ 		    if (len & 1)
+ 			*out++ = *from++;
+                 }
+--- a/lib/zlib_inflate/inflate.c
++++ b/lib/zlib_inflate/inflate.c
+@@ -23,6 +23,12 @@
+ #define INFLATE_TYPEDO_HOOK(strm, flush) do {} while (0)
+ #define INFLATE_NEED_UPDATEWINDOW(strm) 1
+ #define INFLATE_NEED_CHECKSUM(strm) 1
++#endif
++#ifndef DHYVE_INFLATE_BC_LEN
++#define DHYVE_INFLATE_BC_LEN() do { } while (0)
++#define DHYVE_INFLATE_BC_FAST() do { } while (0)
++#define DHYVE_INFLATE_BC_DIST() do { } while (0)
++#define DHYVE_INFLATE_BC_MATCH() do { } while (0)
+ #endif
+ 
+ int zlib_inflate_workspacesize(void)
+@@ -577,8 +583,10 @@
+             state->mode = LEN;
+ 	    fallthrough;
+         case LEN:
++            DHYVE_INFLATE_BC_LEN();
+             if (have >= 6 && left >= 258) {
+                 RESTORE();
++                DHYVE_INFLATE_BC_FAST();
+                 inflate_fast(strm, out);
+                 LOAD();
+                 break;
+@@ -625,6 +633,7 @@
+             state->mode = DIST;
+ 	    fallthrough;
+         case DIST:
++            DHYVE_INFLATE_BC_DIST();
+             for (;;) {
+                 this = state->distcode[BITS(state->distbits)];
+                 if ((unsigned)(this.bits) <= bits) break;
+@@ -671,6 +680,7 @@
+             state->mode = MATCH;
+ 	    fallthrough;
+         case MATCH:
++            DHYVE_INFLATE_BC_MATCH();
+             if (left == 0) goto inf_leave;
+             copy = out - left;
+             if (state->offset > copy) {         /* copy from window */
+-- 
+2.39.5

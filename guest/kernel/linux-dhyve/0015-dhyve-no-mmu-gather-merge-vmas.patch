@@ -1,0 +1,53 @@
+# Necessity: REQUIRED for determinism. Disables MMU_GATHER_MERGE_VMAS.
+# Speed-up: No (actually slightly slower, but eliminates a timing window).
+Note:
+When unmapping memory, the kernel normally batches up TLB flushes across
+multiple memory regions to do one big flush instead of many small ones. This
+creates a window where stale cache entries might still exist. Under our
+hypervisor, whether a stale entry causes a page fault depends on host timing,
+which varies between runs. This patch makes the kernel flush eagerly at every
+boundary, eliminating the timing-dependent window. It does slightly more work,
+but guarantees determinism.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Wed, 25 Feb 2026 00:00:00 +0000
+Subject: [PATCH] x86: Disable MMU_GATHER_MERGE_VMAS for dhyve determinism
+
+When MMU_GATHER_MERGE_VMAS is enabled, tlb_end_vma() skips flushing
+the TLB at each VMA boundary during munmap/unmap_vmas, instead
+accumulating the range and flushing once at the end of the entire
+multi-VMA teardown.
+
+This creates a window between PTE clearance and TLB invalidation
+that spans multiple VMAs.  Under a deterministic hypervisor the
+guest TLB is not the only cache: EPT entries also cache guest
+physical mappings.  If the host EPT invalidation races with a
+guest access inside this window the guest may or may not take an
+EPT fault, depending on host IPI timing, which varies between runs.
+
+Disable the option so TLB flushes happen eagerly at each VMA
+boundary, eliminating the cross-VMA deferred-flush window.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ arch/x86/Kconfig | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 5cb66fa6e..1b2c9f3ac 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -271,7 +271,10 @@ config X86
+ 	select HAVE_PERF_REGS
+ 	select HAVE_PERF_USER_STACK_DUMP
+ 	select MMU_GATHER_RCU_TABLE_FREE	if PARAVIRT
+-	select MMU_GATHER_MERGE_VMAS
++	# dhyve: disabled for determinism - merging TLB flushes across VMA
++	# boundaries defers flushes, creating a window where stale TLB entries
++	# can cause non-deterministic page faults between runs
++	# select MMU_GATHER_MERGE_VMAS
+ 	select HAVE_POSIX_CPU_TIMERS_TASK_WORK
+ 	select HAVE_REGS_AND_STACK_ACCESS_API
+ 	select HAVE_RELIABLE_STACKTRACE		if UNWINDER_ORC || STACK_VALIDATION
+-- 
+2.43.0

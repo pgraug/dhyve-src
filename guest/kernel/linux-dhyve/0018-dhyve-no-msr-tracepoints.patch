@@ -1,0 +1,56 @@
+# Necessity: NOT required for determinism. Experimental MSR tracepoint disable.
+# Speed-up: Yes (removes tracepoint dispatch overhead).
+Note:
+Tracepoints are debugging hooks that call extra functions to log events. This
+patch removes the tracepoint hooks around MSR (Model Specific Register) reads
+and writes. That eliminates some function-call overhead, so it is technically a
+small speed-up. However, we determined this patch is not needed for
+determinism — the actual divergence comes from elsewhere. It was an experiment.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@local>
+Date: Tue, 10 Mar 2026 00:00:00 +0000
+Subject: [PATCH] x86: Disable read/write MSR tracepoints under dhyve
+
+MSR tracepoints use static-call-backed tracepoint dispatch in hot early init
+paths. Disable the tracepoint hooks for rdmsr/wrmsr so we can test whether the
+remaining divergence is seeded by tracepoint/static-call machinery rather than
+the actual MSR values.
+
+Signed-off-by: OpenCode <opencode@local>
+---
+ arch/x86/include/asm/msr.h | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/arch/x86/include/asm/msr.h b/arch/x86/include/asm/msr.h
+index 06c4f0218..ea7f0fc54 100644
+--- a/arch/x86/include/asm/msr.h
++++ b/arch/x86/include/asm/msr.h
+@@ -119,9 +119,6 @@ static inline unsigned long long native_read_msr(unsigned int msr)
+ {
+ 	unsigned long long val;
+ 
+ 	val = __rdmsr(msr);
+-
+-	if (tracepoint_enabled(read_msr))
+-		do_trace_read_msr(msr, val, 0);
+ 
+ 	return val;
+ }
+@@ -135,8 +132,6 @@ static inline unsigned long long native_read_msr_safe(unsigned int msr,
+ 	asm volatile("1: rdmsr ; xor %[err],%[err]\n"
+ 		     "2:\n\t"
+ 		     _ASM_EXTABLE_TYPE_REG(1b, 2b, EX_TYPE_RDMSR_SAFE, %[err])
+ 		     : [err] "=r" (*err), EAX_EDX_RET(val, low, high)
+ 		     : "c" (msr));
+-	if (tracepoint_enabled(read_msr))
+-		do_trace_read_msr(msr, EAX_EDX_VAL(val, low, high), *err);
+ 	return EAX_EDX_VAL(val, low, high);
+ }
+@@ -146,9 +141,6 @@ static inline void notrace
+ native_write_msr(unsigned int msr, u32 low, u32 high)
+ {
+ 	__wrmsr(msr, low, high);
+-
+-	if (tracepoint_enabled(write_msr))
+-		do_trace_write_msr(msr, EAX_EDX_VAL(msr, low, high), 0);
+ }

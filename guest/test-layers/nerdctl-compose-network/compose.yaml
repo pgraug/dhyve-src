@@ -1,0 +1,18 @@
+services:
+  server:
+    image: docker.io/dhyve/nerdctl-compose-network:latest
+    command: ["server", "29091"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  client:
+    image: docker.io/dhyve/nerdctl-compose-network:latest
+    command: ["client", "server", "29091"]
+    depends_on:
+      - server
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+
+networks:
+  appnet:
+    external: true
+    name: dhyve-testnet

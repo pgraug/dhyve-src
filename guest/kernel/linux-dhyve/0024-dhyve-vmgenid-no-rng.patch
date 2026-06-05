@@ -1,0 +1,34 @@
+# Necessity: NOT required for determinism. VMGENID is not enabled in config.
+# Speed-up: No.
+Note:
+VMGENID is a feature that gives each virtual machine a unique ID. The kernel
+normally mixes this ID into the random pool so cloned VMs start with different
+randomness. However, VMGENID is not enabled in our kernel config, so this driver
+is never compiled. This patch is irrelevant for our setup.
+diff --git a/drivers/virt/vmgenid.c b/drivers/virt/vmgenid.c
+--- a/drivers/virt/vmgenid.c
++++ b/drivers/virt/vmgenid.c
+@@ -32,14 +32,21 @@ static void vmgenid_notify(struct device *device)
+ 	memcpy(state->this_id, state->next_id, sizeof(state->this_id));
+ 	if (!memcmp(old_id, state->this_id, sizeof(old_id)))
+ 		return;
+-	add_vmfork_randomness(state->this_id, sizeof(state->this_id));
++	/*
++	 * dhyve: VMGENID contents differ between deterministic runs and would
++	 * otherwise perturb the guest RNG's input pool.
++	 */
+ }
+ 
+ static void setup_vmgenid_state(struct vmgenid_state *state, void *virt_addr)
+ {
+ 	state->next_id = virt_addr;
+ 	memcpy(state->this_id, state->next_id, sizeof(state->this_id));
+-	add_device_randomness(state->this_id, sizeof(state->this_id));
++	/*
++	 * dhyve: Do not mix VMGENID into the guest RNG. The ID is intended to
++	 * distinguish cloned VMs, but under deterministic runs it introduces a
++	 * non-reproducible input into input_pool.
++	 */
+ }
+ 
+ #ifdef CONFIG_ACPI

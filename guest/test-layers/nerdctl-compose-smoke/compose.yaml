@@ -1,0 +1,5 @@
+services:
+  app:
+    image: docker.io/dhyve/nerdctl-compose-smoke:latest
+    command: ["5", "compose-smoke"]
+    network_mode: none

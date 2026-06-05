@@ -1,0 +1,7 @@
+services:
+  app:
+    image: docker.io/dhyve/nerdctl-compose-smoke:latest
+    command:
+      - "1000000"
+      - director-hold
+    network_mode: none

@@ -1,0 +1,35 @@
+# Necessity: NOT required for determinism. VMGENID is not enabled in config.
+# Speed-up: No.
+Note:
+This changes the memory allocation inside the VMGENID driver from devm_kmalloc
+(auto-freed when the device unregisters) to plain kzalloc. The idea was to keep
+the device resource list ordering stable for determinism. But since VMGENID is
+not enabled in our kernel config, this driver is never compiled, so the patch
+has no effect.
+diff --git a/drivers/virt/vmgenid.c b/drivers/virt/vmgenid.c
+index 18d71f7186c8..53dd11ec4e2c 100644
+--- a/drivers/virt/vmgenid.c
++++ b/drivers/virt/vmgenid.c
+@@ -145,7 +145,12 @@ static int vmgenid_add(struct platform_device *pdev)
+ 	struct vmgenid_state *state;
+ 	int ret;
+ 
+-	state = devm_kmalloc(dev, sizeof(*state), GFP_KERNEL);
++	/*
++	 * dhyve: Avoid devres allocation/registration for this helper driver.
++	 * The VMGENID payload is already ignored for determinism, and using a
++	 * plain allocation keeps devres list ordering and contents stable.
++	 */
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
+ 	if (!state)
+ 		return -ENOMEM;
+ 
+@@ -155,7 +160,7 @@ static int vmgenid_add(struct platform_device *pdev)
+ 		ret = vmgenid_add_acpi(dev, state);
+ 
+ 	if (ret < 0)
+-		devm_kfree(dev, state);
++		kfree(state);
+ 	return ret;
+ }
+ 

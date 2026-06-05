@@ -1,0 +1,280 @@
+# Maintainer: dhyve <dhyve@example.com>
+# Based on: main/linux-lts from Alpine Linux aports
+
+_flavor=dhyve
+pkgname=linux-$_flavor
+pkgver=6.12.69
+_kernver=${pkgver%.*}
+pkgrel=0
+pkgdesc="Linux kernel for dhyve deterministic hypervisor"
+url="https://www.kernel.org"
+arch="x86_64"
+license="GPL-2.0-only"
+depends="initramfs-generator"
+_depends_dev="perl gmp-dev mpc1-dev mpfr-dev elfutils-dev bash flex bison zstd"
+makedepends="$_depends_dev sed installkernel bc linux-headers linux-firmware-any openssl-dev>3 mawk
+	diffutils findutils zstd pahole python3 gcc>=13.1.1_git20230624"
+options="!strip !check"
+subpackages="$pkgname-dev:_dev:$CBUILD_ARCH"
+
+source="https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/linux-$_kernver.tar.xz
+	0001-powerpc-boot-wrapper-Add-z-notext-flag-for-ppc64le.patch
+	0002-x86-Compress-vmlinux-with-zstd-19-instead-of-22.patch
+	0003-kexec-add-kexec_load_disabled-boot-option.patch
+	0004-objtool-respect-AWK-setting.patch
+	0005-powerpc-config-defang-gcc-check-for-stack-protector-.patch
+	0006-dhyve-determinism.patch
+	0007-dhyve-no-timer-check.patch
+	0008-dhyve-rng-determinism.patch
+	0009-dhyve-sched-clock-no-retry.patch
+	0010-dhyve-timekeeping-no-retry.patch
+	0011-dhyve-cyc2ns-no-retry.patch
+	0012-dhyve-sched-clock-local-no-retry.patch
+	0013-dhyve-seqcount-no-retry.patch
+	0014-dhyve-tlb-no-pcid-lazy-flush.patch
+	0015-dhyve-no-mmu-gather-merge-vmas.patch
+	0016-dhyve-rng-no-rdseed-rdrand.patch
+	0017-dhyve-fixed-fib-multipath-seed.patch
+	0018-dhyve-no-msr-tracepoints.patch
+	0019-dhyve-static-call-breadcrumbs.patch
+	0020-dhyve-decompressor-breadcrumbs.patch
+	0021-dhyve-tsc-refine-breadcrumbs.patch
+	0022-dhyve-random-no-device-rdtsc.patch
+	0023-dhyve-rng-no-timing-entropy.patch
+	0024-dhyve-vmgenid-no-rng.patch
+	0025-dhyve-vmgenid-no-devm-kmalloc.patch
+	virt.x86_64.config
+	dhyve.config
+	"
+
+if [ "${pkgver%.0}" = "$pkgver" ]; then
+	# Prepend to apply first
+	source="patch-$pkgver.patch.xz::https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/patch-$pkgver.xz $source"
+fi
+
+builddir="$srcdir/linux-$_kernver"
+
+_kernelarch() {
+	local arch="$1"
+	case "$arch" in
+		aarch64*) arch="arm64" ;;
+		arm*) arch="arm" ;;
+		ppc*) arch="powerpc" ;;
+		s390*) arch="s390" ;;
+		riscv*) arch="riscv" ;;
+		loongarch64) arch="loongarch" ;;
+	esac
+	echo "$arch"
+}
+
+prepare() {
+	default_prepare
+
+	# remove localversion from patch if any
+	rm -f localversion*
+
+	local _builddir="$srcdir/build-$_flavor.$CARCH"
+	mkdir -p "$_builddir"
+
+	# Mark kernel as dhyve build
+	echo "-$pkgrel-$_flavor" > "$_builddir/localversion-alpine"
+
+	# Start from Alpine's virt config (VM-optimised baseline)
+	cp "$srcdir/virt.$CARCH.config" "$_builddir/.config"
+
+	msg "Applying dhyve determinism config overrides"
+	# Merge dhyve.config into the base config.
+	# merge_config.sh uses readlink -m (GNU-only, not BusyBox), so we
+	# replicate its logic inline: for each symbol in the fragment, remove
+	# its old definition from .config, then append the new value.
+	# olddefconfig then validates and fixes up any dependency issues.
+	_cfg="$_builddir/.config"
+	_frag="$srcdir/dhyve.config"
+	while IFS= read -r _line; do
+		case "$_line" in
+		"# CONFIG_"*" is not set")
+			_sym="${_line#\# CONFIG_}"
+			_sym="${_sym% is not set}"
+			;;
+		"CONFIG_"*"="*)
+			_sym="${_line%%=*}"
+			_sym="${_sym#CONFIG_}"
+			;;
+		*)
+			continue
+			;;
+		esac
+		sed -i \
+			-e "/^CONFIG_${_sym}=/d" \
+			-e "/^# CONFIG_${_sym} is not set/d" \
+			"$_cfg"
+	done < "$_frag"
+	grep -E '^(CONFIG_[A-Z0-9_]+=|# CONFIG_[A-Z0-9_]+ is not set)' \
+		"$_frag" >> "$_cfg"
+	make -C "$builddir" \
+		O="$_builddir" \
+		ARCH="$(_kernelarch $CARCH)" \
+		olddefconfig
+}
+
+set_kbuild_timestamp() {
+	export KBUILD_BUILD_TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S' -u${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
+}
+
+build() {
+	unset LDFLAGS CFLAGS CPPFLAGS CXXFLAGS
+	set_kbuild_timestamp
+
+	msg "Building $_flavor kernel"
+	cd "$srcdir/build-$_flavor.$CARCH"
+
+	mkdir -p certs
+	sed -e 's/#O = Unspecified company/O = dhyve/' \
+		"$builddir/certs/default_x509.genkey" \
+		> certs/x509.genkey
+
+	make ARCH="$(_kernelarch $CARCH)" \
+		CC="${CC:-gcc}" \
+		AWK="${AWK:-mawk}" \
+		KBUILD_BUILD_VERSION="$((pkgrel + 1))-Alpine"
+}
+
+_package() {
+	local _buildflavor="$1" _outdir="$2"
+	set_kbuild_timestamp
+
+	cd "$srcdir/build-$_buildflavor.$CARCH"
+	local _abi_release
+	_abi_release="$(make -s kernelrelease)"
+	cp Module.symvers Module.symvers.backup
+
+	mkdir -p "$_outdir/boot" "$_outdir/lib/modules"
+
+	make modules_install install \
+		ARCH="$(_kernelarch $CARCH)" \
+		INSTALL_MOD_PATH="$_outdir" \
+		INSTALL_MOD_STRIP=1 \
+		INSTALL_PATH="$_outdir/boot"
+
+	cp Module.symvers.backup Module.symvers
+
+	rm -f "$_outdir/lib/modules/$_abi_release/build" \
+		"$_outdir/lib/modules/$_abi_release/source"
+	rm -rf "$_outdir/lib/firmware"
+
+	install -D -m644 include/config/kernel.release \
+		"$_outdir/usr/share/kernel/$_buildflavor/kernel.release"
+}
+
+package() {
+	depends="$depends linux-firmware-any"
+	_package "$_flavor" "$pkgdir"
+}
+
+_dev() {
+	local _flavor
+	_flavor=$(echo "$subpkgname" | sed -E 's/(^linux-|-dev$)//g')
+	local _builddir="$srcdir/build-$_flavor.$CARCH"
+	local _abi_release
+	_abi_release="$(make -C "$_builddir" -s kernelrelease)"
+
+	pkgdesc="Headers and script for third party modules for $_flavor kernel"
+	depends="$_depends_dev"
+	local dir="$subpkgdir/usr/src/linux-headers-$_abi_release"
+	set_kbuild_timestamp
+
+	mkdir -p "$dir"
+	cp -a "$_builddir/.config" "$_builddir/localversion-alpine" "$dir/"
+
+	install -D -t "$dir/certs" "$_builddir/certs/signing_key.x509" || :
+
+	make -C "$builddir" \
+		O="$dir" \
+		ARCH="$(_kernelarch $CARCH)" \
+		AWK="${AWK:-mawk}" \
+		prepare modules_prepare scripts
+
+	rm "$dir/Makefile" "$dir/source"
+
+	cd "$builddir"
+	find .  -path './include/*' -prune \
+		-o -path './scripts/*' -prune -o -type f \
+		\( -name 'Makefile*' -o -name 'Kconfig*' -o -name 'Kbuild*' -o \
+		   -name '*.sh' -o -name '*.pl' -o -name '*.lds' -o -name 'Platform' \) \
+		-print | cpio -pdm "$dir"
+
+	cp -a scripts include "$dir"
+
+	find "arch/x86" -name include -type d -print | while IFS='' read -r folder; do
+		find "$folder" -type f
+	done | sort -u | cpio -pdm "$dir"
+
+	install -Dm644 "$srcdir/build-$_flavor.$CARCH/Module.symvers" \
+		"$dir/Module.symvers"
+
+	msg "Removing documentation..."
+	rm -r "$dir/Documentation"
+	find "$dir" -type f -name '*.o' -printf 'Removing %P\n' -delete
+
+	msg "Removing unneeded arch headers..."
+	for i in "$dir/arch/"*; do
+		if [ "${i##*/}" != "x86" ]; then
+			echo "  ${i##*/}"
+			rm -r "$i"
+		fi
+	done
+
+	if [ -n "$ARTIFACTS_DIR" ]; then
+		local _artifact_dir="$ARTIFACTS_DIR/$_abi_release/arch/x86/boot/compressed"
+		mkdir -p "$_artifact_dir"
+		for f in vmlinux head_64.o misc.o vmlinux.bin vmlinux.bin.gz vmlinux.bin.zst; do
+			if [ -f "$_builddir/arch/x86/boot/compressed/$f" ]; then
+				cp "$_builddir/arch/x86/boot/compressed/$f" "$_artifact_dir/"
+			fi
+		done
+
+		if [ -f "$_builddir/vmlinux" ]; then
+			cp "$_builddir/vmlinux" "$ARTIFACTS_DIR/$_abi_release/"
+		fi
+
+		if [ -f "$_builddir/System.map" ]; then
+			cp "$_builddir/System.map" "$ARTIFACTS_DIR/$_abi_release/"
+		fi
+	fi
+
+	mkdir -p "$subpkgdir/lib/modules/$_abi_release"
+	ln -sf "/usr/src/linux-headers-$_abi_release" \
+		"$subpkgdir/lib/modules/$_abi_release/build"
+}
+
+sha512sums="
+  SKIP  patch-6.12.69.patch.xz
+  SKIP  linux-6.12.tar.xz
+  SKIP  0001-powerpc-boot-wrapper-Add-z-notext-flag-for-ppc64le.patch
+  SKIP  0002-x86-Compress-vmlinux-with-zstd-19-instead-of-22.patch
+  SKIP  0003-kexec-add-kexec_load_disabled-boot-option.patch
+  SKIP  0004-objtool-respect-AWK-setting.patch
+  SKIP  0005-powerpc-config-defang-gcc-check-for-stack-protector-.patch
+  SKIP  0006-dhyve-determinism.patch
+  SKIP  0007-dhyve-no-timer-check.patch
+  SKIP  0008-dhyve-rng-determinism.patch
+  SKIP  0009-dhyve-sched-clock-no-retry.patch
+  SKIP  0010-dhyve-timekeeping-no-retry.patch
+  SKIP  0011-dhyve-cyc2ns-no-retry.patch
+  SKIP  0012-dhyve-sched-clock-local-no-retry.patch
+  SKIP  0013-dhyve-seqcount-no-retry.patch
+  SKIP  0014-dhyve-tlb-no-pcid-lazy-flush.patch
+  SKIP  0015-dhyve-no-mmu-gather-merge-vmas.patch
+  SKIP  0016-dhyve-rng-no-rdseed-rdrand.patch
+  SKIP  0017-dhyve-fixed-fib-multipath-seed.patch
+  SKIP  0018-dhyve-no-msr-tracepoints.patch
+  SKIP  0019-dhyve-static-call-breadcrumbs.patch
+  SKIP  0020-dhyve-decompressor-breadcrumbs.patch
+  SKIP  0021-dhyve-tsc-refine-breadcrumbs.patch
+  SKIP  0022-dhyve-random-no-device-rdtsc.patch
+  SKIP  0023-dhyve-rng-no-timing-entropy.patch
+  SKIP  0024-dhyve-vmgenid-no-rng.patch
+  SKIP  0025-dhyve-vmgenid-no-devm-kmalloc.patch
+  SKIP  virt.x86_64.config
+	SKIP  dhyve.config
+	"

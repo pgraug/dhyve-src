@@ -1,0 +1,69 @@
+# Necessity: REQUIRED for determinism. Removes seqcount retry in sched_clock_noinstr().
+# Speed-up: No.
+Note:
+The kernel reads the scheduler clock using a "seqcount" pattern. Imagine
+reading a version number, then reading some data, then checking the version
+again. If the version changed, you retry. But timer interrupts can change the
+version between the two checks, causing an extra retry that adds branches.
+Because that retry happens at slightly different moments between runs, the total
+branch count drifts apart. This patch removes the retry loop and reads once.
+Since there is only one CPU, no other processor can be writing the data at the
+same time, so one read is safe.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Tue, 24 Feb 2026 00:00:00 +0000
+Subject: [PATCH] sched_clock: Skip seqcount latch retry for dhyve guests
+
+sched_clock_noinstr() uses a seqcount latch retry loop to protect
+against concurrent writers (the sched_clock_timer hrtimer) updating the
+clock data mid-read.  On a dhyve guest, that hrtimer fires as a timer
+interrupt and can update cd.seq between the seqcount read and the retry
+check, causing one extra loop iteration and therefore one extra
+conditional branch compared to a run where the interrupt did not fire in
+that window.  This off-by-one branch-count difference persists for the
+remainder of the run, causing determinism failures.
+
+Replace the do-while retry loop with a single unconditional read.  Under
+dhyve's single-vCPU deterministic environment the seqcount latch exists
+only to guard against concurrent CPU races that cannot occur here, so a
+single-pass read is safe.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ kernel/time/sched_clock.c | 21 ++++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/kernel/time/sched_clock.c b/kernel/time/sched_clock.c
+index 68d6c1190..c028ef9a1 100644
+--- a/kernel/time/sched_clock.c
++++ b/kernel/time/sched_clock.c
+@@ -86,14 +86,21 @@ unsigned long long noinstr sched_clock_noinstr(void)
+ 	unsigned int seq;
+ 	u64 cyc, res;
+ 
+-	do {
+-		seq = raw_read_seqcount_latch(&cd.seq);
+-		rd = cd.read_data + (seq & 1);
+-
+-		cyc = (rd->read_sched_clock() - rd->epoch_cyc) &
+-		      rd->sched_clock_mask;
+-		res = rd->epoch_ns + cyc_to_ns(cyc, rd->mult, rd->shift);
+-	} while (raw_read_seqcount_latch_retry(&cd.seq, seq));
++	/*
++	 * dhyve: Skip the seqcount latch retry loop.  On a dhyve guest the
++	 * sched_clock_timer hrtimer can fire as an interrupt and update cd.seq
++	 * between the seqcount read and the retry check, causing one extra loop
++	 * iteration and therefore one extra conditional branch.  This produces
++	 * an off-by-one branch-count divergence that persists for the rest of
++	 * the run.  A single-pass read is safe under dhyve's single-vCPU,
++	 * deterministic environment — the latch exists only to protect against
++	 * concurrent writer races that cannot cause real harm here.
++	 */
++	seq = raw_read_seqcount_latch(&cd.seq);
++	rd = cd.read_data + (seq & 1);
++	cyc = (rd->read_sched_clock() - rd->epoch_cyc) &
++	      rd->sched_clock_mask;
++	res = rd->epoch_ns + cyc_to_ns(cyc, rd->mult, rd->shift);
+ 
+ 	return res;
+ }

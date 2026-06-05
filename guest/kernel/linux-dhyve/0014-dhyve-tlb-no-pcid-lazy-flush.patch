@@ -1,0 +1,65 @@
+# Necessity: REQUIRED for determinism. Forces TLB flush on ASID reuse.
+# Speed-up: No (actually slightly slower, but guarantees determinism).
+Note:
+When switching between processes, the CPU keeps a small cache (TLB) of recently
+used memory translations. Normally the kernel can skip flushing this cache if it
+thinks the entries are still valid. But under our hypervisor, the host might
+invalidate those entries behind the scenes at slightly different times between
+runs. If the guest then touches a stale entry, it may or may not take a page
+fault depending on timing. This patch always flushes the cache on context
+switch, so the state is the same every run. It does a little more work, but it
+guarantees determinism.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Wed, 25 Feb 2026 00:00:00 +0000
+Subject: [PATCH] x86/tlb: Always flush TLB on ASID reuse under dhyve
+
+Linux normally skips a TLB flush on context switch when the ASID
+(PCID) slot is already loaded for the target mm and tlb_gen is
+current, relying on the CPU's PCID TLB to still hold valid entries.
+
+Under a deterministic hypervisor this is unsafe: the host may
+invalidate EPT entries (e.g. pmap_invalidate_ept triggered by
+pmap_invalidate_all) between guest VM exits.  The guest TLB still
+holds the old guest-physical mapping, so the next access hits a
+stale TLB entry.  Whether this happens depends on the timing of
+host IPIs, which varies between runs and produces non-deterministic
+spurious EPT faults.
+
+Fix: always set need_flush = true when we find a matching ASID,
+so the context switch always issues an invpcid / CR3 reload.
+The PCID slot is still reused (no ASID churn), only the
+conditional skip of the TLB invalidation is removed.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ arch/x86/mm/tlb.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/mm/tlb.c b/arch/x86/mm/tlb.c
+index b0678d59e..c0f1e98f1 100644
+--- a/arch/x86/mm/tlb.c
++++ b/arch/x86/mm/tlb.c
+@@ -234,8 +234,18 @@ static void choose_new_asid(struct mm_struct *next, u64 next_tlb_gen,
+ 			continue;
+ 
+ 		*new_asid = asid;
+-		*need_flush = (this_cpu_read(cpu_tlbstate.ctxs[asid].tlb_gen) <
+-			       next_tlb_gen);
++		/*
++		 * dhyve: always flush when switching to a cached ASID.
++		 * Normally Linux skips the flush when tlb_gen is current,
++		 * relying on the PCID TLB to still hold valid entries from
++		 * the last time this mm ran on this CPU.  Under a
++		 * deterministic hypervisor this is unsafe: the host may
++		 * have invalidated EPT entries (e.g. pmap_invalidate_ept)
++		 * between guest exits, leaving stale guest TLB entries that
++		 * produce non-deterministic spurious page faults.  Force a
++		 * flush unconditionally so TLB state is always consistent.
++		 */
++		*need_flush = true;
+ 		return;
+ 	}
+ 
+-- 
+2.43.0

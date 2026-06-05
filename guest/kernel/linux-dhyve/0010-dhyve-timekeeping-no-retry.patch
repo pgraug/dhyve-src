@@ -1,0 +1,122 @@
+# Necessity: REQUIRED for determinism. Removes seqcount retry in timekeeping and printk.
+# Speed-up: No.
+Note:
+This is the same idea as patch 0009, but applied to the system clock and printk
+timestamp code. Those functions also use seqcount retry loops. A timer interrupt
+can hit between the "before" and "after" version checks, causing extra retries.
+Because multiple call sites are affected, the cumulative drift can be large.
+Removing the retries makes every run read the same data exactly once.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Tue, 24 Feb 2026 00:00:00 +0000
+Subject: [PATCH] time/printk: Skip seqcount latch retry loops for dhyve guests
+
+Several fast-path timekeeping and printk functions use seqcount latch
+retry loops to protect against concurrent writers (the LAPIC timer
+interrupt) updating shared data mid-read.  On a dhyve guest, the timer
+interrupt fires at a deterministic instruction count and updates the
+seqcount between the reader's initial read and its retry check.  This
+causes one extra loop iteration per call site when the interrupt fires in
+that window, adding one extra conditional branch per loop.  Because
+multiple such loops exist on frequently-taken code paths, the cumulative
+effect is several off-by-N branch-count divergences that persist for the
+rest of the run.
+
+The affected functions are:
+  - __ktime_get_fast_ns() in timekeeping.c (ktime_get_mono_fast_ns)
+  - __ktime_get_real_fast() in timekeeping.c (ktime_get_real_fast_ns)
+  - latched_seq_read_nolock() in printk.c
+
+Replace each do-while retry loop with a single unconditional read.
+Under dhyve's single-vCPU deterministic environment the seqcount latch
+exists only to guard against concurrent CPU races that cannot occur
+here, so a single-pass read is safe.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ kernel/printk/printk.c    | 11 ++++++++---
+ kernel/time/timekeeping.c | 25 +++++++++++++++++++------
+ 2 files changed, 27 insertions(+), 9 deletions(-)
+
+diff --git a/kernel/printk/printk.c b/kernel/printk/printk.c
+index beb808f4c..e5a436c1e 100644
+--- a/kernel/printk/printk.c
++++ b/kernel/printk/printk.c
+@@ -573,11 +573,16 @@ static u64 latched_seq_read_nolock(struct latched_seq *ls)
+ 	unsigned int idx;
+ 	u64 val;
+ 
+-	do {
+-		seq = raw_read_seqcount_latch(&ls->latch);
+-		idx = seq & 0x1;
+-		val = ls->val[idx];
+-	} while (raw_read_seqcount_latch_retry(&ls->latch, seq));
++	/*
++	 * dhyve: Skip the seqcount latch retry loop.  A timer interrupt can
++	 * update ls->latch between the seqcount read and the retry check,
++	 * causing one extra loop iteration (one extra conditional branch).
++	 * Under dhyve's single-vCPU deterministic environment a single-pass
++	 * read is safe.
++	 */
++	seq = raw_read_seqcount_latch(&ls->latch);
++	idx = seq & 0x1;
++	val = ls->val[idx];
+ 
+ 	return val;
+ }
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+index 969330824..c5265c854 100644
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -343,12 +343,18 @@ static __always_inline u64 __ktime_get_fast_ns(struct tk_fast *tkf)
+ 	unsigned int seq;
+ 	u64 now;
+ 
+-	do {
+-		seq = raw_read_seqcount_latch(&tkf->seq);
+-		tkr = tkf->base + (seq & 0x01);
+-		now = ktime_to_ns(tkr->base);
+-		now += timekeeping_get_ns(tkr);
+-	} while (raw_read_seqcount_latch_retry(&tkf->seq, seq));
++	/*
++	 * dhyve: Skip the seqcount latch retry loop.  The LAPIC timer
++	 * interrupt updates tkf->seq between the seqcount read and the retry
++	 * check, causing one extra loop iteration (one extra conditional
++	 * branch) per call site when the interrupt fires in that window.
++	 * Under dhyve's single-vCPU deterministic environment a single-pass
++	 * read is safe.
++	 */
++	seq = raw_read_seqcount_latch(&tkf->seq);
++	tkr = tkf->base + (seq & 0x01);
++	now = ktime_to_ns(tkr->base);
++	now += timekeeping_get_ns(tkr);
+ 
+ 	return now;
+ }
+@@ -458,13 +464,19 @@ static __always_inline u64 __ktime_get_real_fast(struct tk_fast *tkf, u64 *mono)
+ 	u64 basem, baser, delta;
+ 	unsigned int seq;
+ 
+-	do {
+-		seq = raw_read_seqcount_latch(&tkf->seq);
+-		tkr = tkf->base + (seq & 0x01);
+-		basem = ktime_to_ns(tkr->base);
+-		baser = ktime_to_ns(tkr->base_real);
+-		delta = timekeeping_get_ns(tkr);
+-	} while (raw_read_seqcount_latch_retry(&tkf->seq, seq));
++	/*
++	 * dhyve: Skip the seqcount latch retry loop.  The LAPIC timer
++	 * interrupt updates tkf->seq between the seqcount read and the retry
++	 * check, causing one extra loop iteration (one extra conditional
++	 * branch) per call site when the interrupt fires in that window.
++	 * Under dhyve's single-vCPU deterministic environment a single-pass
++	 * read is safe.
++	 */
++	seq = raw_read_seqcount_latch(&tkf->seq);
++	tkr = tkf->base + (seq & 0x01);
++	basem = ktime_to_ns(tkr->base);
++	baser = ktime_to_ns(tkr->base_real);
++	delta = timekeeping_get_ns(tkr);
+ 
+ 	if (mono)
+ 		*mono = basem + delta;

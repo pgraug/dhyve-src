@@ -1,0 +1,89 @@
+# Necessity: REQUIRED for determinism. Disables all seqcount read-side retries.
+# Speed-up: No.
+Note:
+This is the "big hammer" fix. Instead of checking whether a version number
+changed and looping again, it always says "no retry needed." On a single-CPU
+guest, the only thing that could change the data is a timer interrupt, and that
+interrupt runs to completion before our code resumes. So the data is always in a
+consistent state after a single read. This fixes every seqcount retry site at
+once.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Wed, 25 Feb 2026 00:00:00 +0000
+Subject: [PATCH] seqlock: Never retry seqcount reads on dhyve guests
+
+Many kernel functions protect shared time-data with seqcount read-side
+loops:
+
+    do {
+        seq = read_seqcount_begin(&s);
+        /* read shared data */
+    } while (read_seqcount_retry(&s, seq));
+
+On a dhyve guest the LAPIC timer interrupt fires at a deterministic
+branch count and then updates the seqcount (increment odd, update data,
+increment even).  If the interrupt fires between read_seqcount_begin()
+and read_seqcount_retry() the sequence counter will have changed by 2
+(still even) but read_seqcount_retry() returns true because the value
+differs from the snapshot taken at the top of the loop.  This causes a
+non-deterministic extra loop iteration that adds a variable number of
+branches depending on which run the interrupt happens to fire in the
+window.
+
+Affected callers include ktime_get(), ktime_get_real_ts64(),
+ktime_get_with_offset(), ktime_get_raw(), ktime_get_ts64(),
+ktime_get_coarse_with_offset(), ktime_mono_to_any(),
+timekeeping_valid_for_hres(), timekeeping_max_deferment(),
+ktime_real_to_base_clock(), and the seqcount_latch variants used by
+__ktime_get_fast_ns() / __ktime_get_real_fast() in timekeeping.c.
+
+On a single-vCPU guest there are no concurrent CPU writers; the only
+writer that can race is an interrupt on the same CPU.  The interrupt
+runs to completion and restores the seqcount to an even value before
+the interrupted reader resumes.  A single-pass read is therefore
+always consistent: the reader sees either the pre-interrupt or the
+post-interrupt data, never a torn half-update.
+
+Replace the retry-detection in do___read_seqcount_retry() and
+raw_read_seqcount_latch_retry() with unconditional 0-return.
+do_read_seqcount_retry() and read_seqcount_latch_retry() call these
+primitives and are therefore also fixed.  All seqcount write-side
+helpers are unchanged.  This kernel is built exclusively for the
+single-vCPU dhyve environment and is not intended for general use.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ include/linux/seqlock.h | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/seqlock.h b/include/linux/seqlock.h
+index 5298765d6..64f274e35 100644
+--- a/include/linux/seqlock.h
++++ b/include/linux/seqlock.h
+@@ -365,7 +365,15 @@ SEQCOUNT_LOCKNAME(mutex,        struct mutex,    true,     mutex)
+ static inline int do___read_seqcount_retry(const seqcount_t *s, unsigned start)
+ {
+ 	kcsan_atomic_next(0);
+-	return unlikely(READ_ONCE(s->sequence) != start);
++	/*
++	 * dhyve: Never retry seqcount reads.  On a single-vCPU guest the
++	 * only seqcount writer is the timer interrupt, which completes fully
++	 * before any reader resumes.  Suppressing retries eliminates
++	 * non-deterministic branch divergences caused by variable retry
++	 * counts across runs.
++	 */
++	(void)s; (void)start;
++	return 0;
+ }
+ 
+ /**
+@@ -649,7 +657,8 @@ static __always_inline int
+ raw_read_seqcount_latch_retry(const seqcount_latch_t *s, unsigned start)
+ {
+ 	smp_rmb();
+-	return unlikely(READ_ONCE(s->seqcount.sequence) != start);
++	(void)s; (void)start;
++	return 0; /* dhyve: never retry (see do___read_seqcount_retry) */
+ }
+ 
+ /**

@@ -1,0 +1,107 @@
+services:
+  table:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["java", "Table"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/sync/table-ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil0:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["java", "Philosopher", "0"]
+    depends_on:
+      table:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/sync/phil0-ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil1:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["java", "Philosopher", "1"]
+    depends_on:
+      table:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/sync/phil1-ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil2:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["java", "Philosopher", "2"]
+    depends_on:
+      table:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/sync/phil2-ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil3:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["java", "Philosopher", "3"]
+    depends_on:
+      table:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/sync/phil3-ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil4:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["java", "Philosopher", "4"]
+    depends_on:
+      table:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/sync/phil4-ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  starter:
+    image: docker.io/dhyve/dining-philosophers:latest
+    command: ["sh", "-c", "printf 'start\\n' >/sync/start"]
+    depends_on:
+      phil0:
+        condition: service_healthy
+      phil1:
+        condition: service_healthy
+      phil2:
+        condition: service_healthy
+      phil3:
+        condition: service_healthy
+      phil4:
+        condition: service_healthy
+    volumes: [sync:/sync]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+
+networks:
+  appnet:
+    external: true
+    name: dhyve-philosophers
+
+volumes:
+  sync:

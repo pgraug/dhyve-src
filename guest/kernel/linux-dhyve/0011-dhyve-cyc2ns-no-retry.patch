@@ -1,0 +1,60 @@
+# Necessity: REQUIRED for determinism. Removes seqcount retry in __cyc2ns_read().
+# Speed-up: No.
+Note:
+This patch removes yet another seqcount retry loop, this time in the code that
+converts CPU clock cycles to nanoseconds. Again, a timer interrupt can change
+the conversion data mid-read, causing an extra retry. Since our VM never
+changes CPU frequency after boot, the conversion data is constant, so we just
+read it directly without retrying. No other CPU can modify it because there is
+only one CPU.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Wed, 25 Feb 2026 00:00:00 +0000
+Subject: [PATCH] x86/tsc: Skip seqcount latch retry in __cyc2ns_read for dhyve guests
+
+__cyc2ns_read() uses a seqcount latch retry loop to protect against
+concurrent writers (frequency scaling) updating the cyc2ns data while
+a reader is mid-read.  On a dhyve guest, the LAPIC timer interrupt can
+update the seqcount between the reader's initial read and the retry
+check, causing a non-deterministic number of loop iterations.
+
+This manifests as a 242-branch divergence in the gap between two
+consecutive native_sched_clock calls at ~101M branches into boot.
+The divergence occurs entirely within guest code (no VM exits), because
+the retry loop takes extra branches when the seqcount changes.
+
+For dhyve guests, the cyc2ns data is set once at boot and never updated
+(no CPU frequency scaling).  Remove the retry loop and always read from
+data[0] directly, making native_sched_clock fully deterministic.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ arch/x86/kernel/tsc.c | 13 ++-----------
+ 1 file changed, 3 insertions(+), 10 deletions(-)
+
+diff --git a/arch/x86/kernel/tsc.c b/arch/x86/kernel/tsc.c
+index 1111111..2222222 100644
+--- a/arch/x86/kernel/tsc.c
++++ b/arch/x86/kernel/tsc.c
+@@ -73,16 +73,9 @@ static DEFINE_PER_CPU_ALIGNED(struct cyc2ns, cyc2ns);
+ __always_inline void __cyc2ns_read(struct cyc2ns_data *data)
+ {
+-	int seq, idx;
+-
+-	do {
+-		seq = this_cpu_read(cyc2ns.seq.seqcount.sequence);
+-		idx = seq & 1;
+-
+-		data->cyc2ns_offset = this_cpu_read(cyc2ns.data[idx].cyc2ns_offset);
+-		data->cyc2ns_mul    = this_cpu_read(cyc2ns.data[idx].cyc2ns_mul);
+-		data->cyc2ns_shift  = this_cpu_read(cyc2ns.data[idx].cyc2ns_shift);
+-
+-	} while (unlikely(seq != this_cpu_read(cyc2ns.seq.seqcount.sequence)));
++	/* dhyve: cyc2ns never changes at runtime; skip seqcount retry loop */
++	data->cyc2ns_offset = this_cpu_read(cyc2ns.data[0].cyc2ns_offset);
++	data->cyc2ns_mul    = this_cpu_read(cyc2ns.data[0].cyc2ns_mul);
++	data->cyc2ns_shift  = this_cpu_read(cyc2ns.data[0].cyc2ns_shift);
+ }
+ 
+ __always_inline void cyc2ns_read_begin(struct cyc2ns_data *data)
+

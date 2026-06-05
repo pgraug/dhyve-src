@@ -1,0 +1,52 @@
+services:
+  table:
+    image: docker.io/dhyve/director-dining-philosophers:latest
+    command: ["java", "Table"]
+    volumes: ["/run/director-dining-philosophers-sync:/sync"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil0:
+    image: docker.io/dhyve/director-dining-philosophers:latest
+    command: ["java", "Philosopher", "0"]
+    depends_on:
+      - table
+    volumes: ["/run/director-dining-philosophers-sync:/sync"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil1:
+    image: docker.io/dhyve/director-dining-philosophers:latest
+    command: ["java", "Philosopher", "1"]
+    depends_on:
+      - table
+    volumes: ["/run/director-dining-philosophers-sync:/sync"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil2:
+    image: docker.io/dhyve/director-dining-philosophers:latest
+    command: ["java", "Philosopher", "2"]
+    depends_on:
+      - table
+    volumes: ["/run/director-dining-philosophers-sync:/sync"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil3:
+    image: docker.io/dhyve/director-dining-philosophers:latest
+    command: ["java", "Philosopher", "3"]
+    depends_on:
+      - table
+    volumes: ["/run/director-dining-philosophers-sync:/sync"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+  phil4:
+    image: docker.io/dhyve/director-dining-philosophers:latest
+    command: ["java", "Philosopher", "4"]
+    depends_on:
+      - table
+    volumes: ["/run/director-dining-philosophers-sync:/sync"]
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+
+networks:
+  appnet:
+    external: true
+    name: dhyve-philosophers

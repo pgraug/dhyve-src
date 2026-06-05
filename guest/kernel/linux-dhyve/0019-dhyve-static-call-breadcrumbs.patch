@@ -1,0 +1,167 @@
+# Necessity: NOT required for determinism. Diagnostic breadcrumbs for divergence correlation.
+# Speed-up: No.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@local>
+Date: Thu, 12 Mar 2026 00:00:00 +0000
+Subject: [PATCH] x86: Add early static-call breadcrumbs for dhyve
+
+Emit a small number of port 0x80 breadcrumbs from the early static-call,
+text-poke and early PCI paths so dhyve can correlate the first deterministic
+divergence with a specific guest-side code path.
+
+Signed-off-by: OpenCode <opencode@local>
+---
+ arch/x86/kernel/alternative.c | 10 ++++++++++
+ arch/x86/kernel/static_call.c | 11 +++++++++++
+ arch/x86/pci/early.c          |  9 +++++++++
+ kernel/static_call_inline.c   | 15 +++++++++++++++
+ 4 files changed, 45 insertions(+)
+
+diff --git a/arch/x86/kernel/alternative.c b/arch/x86/kernel/alternative.c
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -70,6 +70,15 @@
+ 	return 1;
+ }
+ __setup("noreplace-smp", setup_noreplace_smp);
++
++static __always_inline void
++dhyve_alt_bc(u8 tag, int *count, int limit)
++{
++	if (*count >= limit)
++		return;
++	(*count)++;
++	outb(tag, 0x80);
++}
+ 
+ #define DPRINTK(type, fmt, args...)					\
+ do {									\
+@@ -1980,7 +1989,10 @@
+ 				      size_t len)
+ {
+ 	unsigned long flags;
++	static int dhyve_text_poke_bc_count;
+ 
++	dhyve_alt_bc(0xd3, &dhyve_text_poke_bc_count, 16);
++
+ 	if (boot_cpu_has(X86_FEATURE_NX) &&
+ 	    is_module_text_address((unsigned long)addr)) {
+ 		/*
+diff --git a/arch/x86/kernel/static_call.c b/arch/x86/kernel/static_call.c
+--- a/arch/x86/kernel/static_call.c
++++ b/arch/x86/kernel/static_call.c
+@@ -2,6 +2,7 @@
+ #include <linux/static_call.h>
+ #include <linux/memory.h>
+ #include <linux/bug.h>
++#include <asm/io.h>
+ #include <asm/text-patching.h>
+ 
+ enum insn_type {
+@@ -41,6 +42,15 @@
+ 
+ extern void __static_call_return(void);
+ 
++static __always_inline void
++dhyve_static_call_bc(u8 tag, int *count, int limit)
++{
++	if (*count >= limit)
++		return;
++	(*count)++;
++	outb(tag, 0x80);
++}
++
+ asm (".global __static_call_return\n\t"
+      ".type __static_call_return, @function\n\t"
+      ASM_FUNC_ALIGN "\n\t"
+@@ -113,6 +123,10 @@
+ 
+ static void __static_call_validate(u8 *insn, bool tail, bool tramp)
+ {
++	static int dhyve_static_call_validate_bc_count;
++
++	dhyve_static_call_bc(0xd1, &dhyve_static_call_validate_bc_count, 16);
++
+ 	u8 opcode = insn[0];
+ 
+ 	if (tramp && memcmp(insn+5, tramp_ud, 3)) {
+diff --git a/arch/x86/pci/early.c b/arch/x86/pci/early.c
+--- a/arch/x86/pci/early.c
++++ b/arch/x86/pci/early.c
+@@ -5,6 +5,15 @@
+ #include <asm/io.h>
+ #include <asm/pci_x86.h>
+ 
++static __always_inline void
++dhyve_pci_bc(u8 tag, int *count, int limit)
++{
++	if (*count >= limit)
++		return;
++	(*count)++;
++	outb(tag, 0x80);
++}
++
+ /* Direct PCI access. This is used for PCI accesses in early boot before
+    the PCI subsystem works. */
+ 
+@@ -26,6 +35,9 @@ u8 read_pci_config_byte(u8 bus, u8 slot, u8 func, u8 offset)
+ 
+ u16 read_pci_config_16(u8 bus, u8 slot, u8 func, u8 offset)
+ {
++	static int dhyve_read_pci16_bc_count;
++	dhyve_pci_bc(0xd6, &dhyve_read_pci16_bc_count, 16);
++
+ 	u16 v;
+ 	outl(0x80000000 | (bus<<16) | (slot<<11) | (func<<8) | offset, 0xcf8);
+ 	v = inw(0xcfc + (offset&2));
+diff --git a/kernel/static_call_inline.c b/kernel/static_call_inline.c
+--- a/kernel/static_call_inline.c
++++ b/kernel/static_call_inline.c
+@@ -8,6 +8,7 @@
+ #include <linux/module.h>
+ #include <linux/cpu.h>
+ #include <linux/processor.h>
++#include <asm/io.h>
+ #include <asm/sections.h>
+ 
+ extern struct static_call_site __start_static_call_sites[],
+@@ -16,6 +17,15 @@
+ 				    __stop_static_call_tramp_key[];
+ 
+ int static_call_initialized;
++
++static __always_inline void
++dhyve_static_call_inline_bc(u8 tag, int *count, int limit)
++{
++	if (*count >= limit)
++		return;
++	(*count)++;
++	outb(tag, 0x80);
++}
+ 
+ /*
+  * Must be called before early_initcall() to be effective.
+@@ -77,6 +87,10 @@
+ {
+ 	const struct static_call_site *a = _a;
+ 	const struct static_call_site *b = _b;
++	static int dhyve_static_call_cmp_bc_count;
++
++	dhyve_static_call_inline_bc(0xd4, &dhyve_static_call_cmp_bc_count,
++	    32);
+ 	const struct static_call_key *key_a = static_call_key(a);
+ 	const struct static_call_key *key_b = static_call_key(b);
+ 
+@@ -94,6 +108,10 @@
+ 	long delta = (unsigned long)_a - (unsigned long)_b;
+ 	struct static_call_site *a = _a;
+ 	struct static_call_site *b = _b;
++	static int dhyve_static_call_swap_bc_count;
++
++	dhyve_static_call_inline_bc(0xd5, &dhyve_static_call_swap_bc_count,
++	    16);
+ 	struct static_call_site tmp = *a;
+ 
+ 	a->addr = b->addr  - delta;
+-- 
+2.39.5

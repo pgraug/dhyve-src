@@ -1,0 +1,68 @@
+# Necessity: REQUIRED for determinism. Skips RDTSC busy-wait in timer_irq_works().
+# Speed-up: Yes (avoids millions of slow RDTSC VM exits during boot).
+Note:
+Normally the kernel tests whether the timer works by doing a busy-wait loop that
+reads a hardware clock (RDTSC) millions of times. Under our hypervisor, each
+RDTSC read is slow because it traps to the host. This patch skips that test and
+just says "yes, the timer works." This saves millions of slow operations during
+boot.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Tue, 24 Feb 2026 00:00:00 +0000
+Subject: [PATCH] x86/apic: Skip timer_irq_works() check for dhyve guests
+
+timer_irq_works() busy-waits on RDTSC to measure whether the APIC timer
+fires within a few jiffies. Under dhyve's deterministic hypervisor this
+generates millions of identical RDTSC VM-exits, causing runs to diverge
+at different branch counts depending on when the HLT time-skip fires.
+
+Make the function return 1 unconditionally. The IO-APIC timer routing is
+known to work correctly in the dhyve environment and the check is not
+needed.
+
+This mirrors what VMware does via no_timer_check (commit 854dd54245f7).
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ arch/x86/kernel/apic/io_apic.c | 16 +---------------
+ 1 file changed, 1 insertion(+), 15 deletions(-)
+
+diff --git a/arch/x86/kernel/apic/io_apic.c b/arch/x86/kernel/apic/io_apic.c
+index 1029ea4ac..b251b0a96 100644
+--- a/arch/x86/kernel/apic/io_apic.c
++++ b/arch/x86/kernel/apic/io_apic.c
+@@ -1518,29 +1518,13 @@ static void __init delay_without_tsc(void)
+  */
+ static int __init timer_irq_works(void)
+ {
+-	unsigned long t1 = jiffies;
+-
+-	if (no_timer_check)
+-		return 1;
+-
+-	local_irq_enable();
+-	if (boot_cpu_has(X86_FEATURE_TSC))
+-		delay_with_tsc();
+-	else
+-		delay_without_tsc();
+-
+ 	/*
+-	 * Expect a few ticks at least, to be sure some possible
+-	 * glue logic does not lock up after one or two first
+-	 * ticks in a non-ExtINT mode.  Also the local APIC
+-	 * might have cached one ExtINT interrupt.  Finally, at
+-	 * least one tick may be lost due to delays.
++	 * dhyve: always return 1 to skip the RDTSC busy-wait.
++	 * The busy-wait generates millions of identical RDTSC VM-exits that
++	 * cause non-determinism across runs under dhyve's deterministic
++	 * hypervisor.  The IO-APIC timer works correctly in this environment.
+ 	 */
+-
+-	local_irq_disable();
+-
+-	/* Did jiffies advance? */
+-	return time_after(jiffies, t1 + 4);
++	return 1;
+ }
+ 
+ /*

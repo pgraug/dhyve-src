@@ -1,0 +1,36 @@
+# Necessity: DEBUG / INVESTIGATION only. Not required for determinism.
+# Speed-up: No effect.
+# Note:
+# Adds a printk_once at the top of spurious_kernel_fault() in
+# arch/x86/mm/fault.c so we can detect whether this function is ever
+# entered during a dhyve test run. Both the early return 0 paths and
+# the final return 1 path are interesting, so the print fires on entry.
+# The message will appear in guest dmesg and be captured in dhv test
+# logs (grep for "dhyve: spurious_kernel_fault entered").
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dhyve <dhyve@example.com>
+Date: Wed, 03 Jun 2026 00:00:00 +0000
+Subject: [PATCH] x86/mm/fault: Add entry trace to spurious_kernel_fault
+
+Add a printk_once at the top of spurious_kernel_fault() to confirm
+whether this function is ever executed under dhyve.
+
+Signed-off-by: dhyve <dhyve@example.com>
+---
+ arch/x86/mm/fault.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/x86/mm/fault.c b/arch/x86/mm/fault.c
+index 123456789..abcdef123 100644
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -981,6 +981,9 @@ static noinline int
+ spurious_kernel_fault(unsigned long error_code, unsigned long address)
+ {
+ 	pgd_t *pgd;
++
++	printk_once("dhyve: spurious_kernel_fault entered error_code=0x%lx address=0x%lx\n",
++		    error_code, address);
+ 	p4d_t *p4d;
+ 	pud_t *pud;
+ 	pmd_t *pmd;

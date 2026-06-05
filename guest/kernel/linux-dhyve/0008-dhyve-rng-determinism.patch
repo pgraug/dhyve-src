@@ -1,0 +1,60 @@
+# Necessity: HARMFUL to determinism. Causes reproducible smoke failures when combined with 0016+0023.
+# Speed-up: No.
+Note:
+This patch removes an early-boot check that uses real wall-clock time to decide
+how often to reseed the random number generator. It was meant to help
+determinism, but when combined with patches 0016 and 0023 it actually causes
+reproducible test failures. It turns out the RNG works better when that check
+stays in place. Do not use this patch.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Tue, 24 Feb 2026 00:00:00 +0000
+Subject: [PATCH] random: Skip early-boot interval heuristic for dhyve guests
+
+crng_reseed_interval() reads ktime_get_seconds() to decide whether the
+system is still in early boot, and returns a shorter reseed interval if
+so.  The ktime_get_seconds() call is non-deterministic under dhyve
+because wall-clock time varies between runs, causing the conditional
+branch at the uptime threshold to take a different path and producing an
+off-by-one branch-count divergence that propagates for the remainder of
+the run.
+
+Skip the early-boot heuristic entirely and always return
+CRNG_RESEED_INTERVAL.  The shorter interval during early boot is a
+performance optimisation that is irrelevant for deterministic simulation
+testing.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ drivers/char/random.c | 14 +++++---------
+ 1 file changed, 5 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/char/random.c b/drivers/char/random.c
+index 23ee76bbb..550d582a8 100644
+--- a/drivers/char/random.c
++++ b/drivers/char/random.c
+@@ -234,16 +234,14 @@ static DEFINE_PER_CPU(struct crng, crngs) = {
+  */
+ static unsigned int crng_reseed_interval(void)
+ {
+-	static bool early_boot = true;
+-
+-	if (unlikely(READ_ONCE(early_boot))) {
+-		time64_t uptime = ktime_get_seconds();
+-		if (uptime >= CRNG_RESEED_INTERVAL / HZ * 2)
+-			WRITE_ONCE(early_boot, false);
+-		else
+-			return max_t(unsigned int, CRNG_RESEED_START_INTERVAL,
+-				     (unsigned int)uptime / 2 * HZ);
+-	}
++	/*
++	 * dhyve: Skip the early-boot heuristic that reads ktime_get_seconds().
++	 * Wall-clock time is non-deterministic under dhyve's deterministic
++	 * hypervisor and causes branch-count divergence between runs when the
++	 * uptime threshold comparison goes different ways.  Always return the
++	 * standard interval; the shorter early-boot interval is a performance
++	 * optimisation irrelevant to deterministic simulation testing.
++	 */
+ 	return CRNG_RESEED_INTERVAL;
+ }
+ 

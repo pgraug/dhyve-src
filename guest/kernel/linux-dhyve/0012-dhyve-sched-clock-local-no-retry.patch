@@ -1,0 +1,91 @@
+# Necessity: REQUIRED for determinism. Replaces CAS retry in sched_clock_local().
+# Speed-up: No.
+Note:
+This code normally uses an atomic compare-and-swap (CAS) to update the local
+scheduler clock. Think of it like a reservation system: read the old value,
+compute the new value, then try to swap them. If someone else changed the value
+in between, the swap fails and you retry from the top, re-reading the clock.
+Timer interrupts can cause exactly that failure. This patch replaces the atomic
+swap with a plain write, because on a single-CPU system no other CPU can be
+racing with us.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Wed, 25 Feb 2026 00:00:00 +0000
+Subject: [PATCH] sched/clock: Skip cmpxchg retry in sched_clock_local for dhyve guests
+
+sched_clock_local() uses raw_try_cmpxchg64() to atomically update
+scd->clock, retrying from 'again' (which re-calls sched_clock_noinstr())
+when the CAS fails.  The CAS can fail when a timer interrupt preempts the
+function between reading old_clock and executing the CAS, because
+sched_clock_tick() also calls sched_clock_local() with IRQs disabled,
+modifying scd->clock before the interrupted code's CAS runs.
+
+On a dhyve guest, this manifests as a non-deterministic number of
+native_sched_clock calls (and hence RDTSC instructions) at ~101M
+branches into boot.  The divergence appears as a variable gap (~1067 vs
+~1309 branches) between two consecutive native_sched_clock invocations
+at the same RIP, depending on whether the timer interrupt fired in the
+CAS window.
+
+The sched_clock_stable static key is FALSE during early boot (it is
+only enabled by sched_clock_init_late(), a late_initcall).  During this
+window, local_clock_noinstr() calls sched_clock_local() rather than the
+fast path (sched_clock_noinstr() + offset).  Once stable, the CAS path
+is bypassed entirely, so this patch only affects early-boot behaviour.
+
+On a single-vCPU guest there are no concurrent CPU writers; the only
+writer that can race is an interrupt on the same CPU.  In that case the
+interrupt's write (via sched_clock_tick) completes and returns before
+the interrupted code resumes.  Replacing the CAS with an unconditional
+WRITE_ONCE is therefore safe: we always store the freshest value
+computed from the latest RDTSC, and there is no ABA hazard.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ kernel/sched/clock.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/sched/clock.c b/kernel/sched/clock.c
+index 1111111..2222222 100644
+--- a/kernel/sched/clock.c
++++ b/kernel/sched/clock.c
+@@ -263,31 +263,36 @@ static __always_inline u64 sched_clock_local(struct sched_clock_data *scd)
+ {
+ 	u64 now, clock, old_clock, min_clock, max_clock, gtod;
+ 	s64 delta;
+ 
+-again:
+ 	now = sched_clock_noinstr();
+ 	delta = now - scd->tick_raw;
+ 	if (unlikely(delta < 0))
+ 		delta = 0;
+ 
+ 	old_clock = scd->clock;
+ 
+ 	/*
+ 	 * scd->clock = clamp(scd->tick_gtod + delta,
+ 	 *		      max(scd->tick_gtod, scd->clock),
+ 	 *		      scd->tick_gtod + TICK_NSEC);
+ 	 */
+ 
+ 	gtod = scd->tick_gtod + __gtod_offset;
+ 	clock = gtod + delta;
+ 	min_clock = wrap_max(gtod, old_clock);
+ 	max_clock = wrap_max(old_clock, gtod + TICK_NSEC);
+ 
+ 	clock = wrap_max(clock, min_clock);
+ 	clock = wrap_min(clock, max_clock);
+ 
+-	if (!raw_try_cmpxchg64(&scd->clock, &old_clock, clock))
+-		goto again;
++	/*
++	 * dhyve: Replace cmpxchg retry with unconditional store.  A timer
++	 * interrupt can modify scd->clock between our read of old_clock and
++	 * the CAS, causing a retry that re-calls sched_clock_noinstr() and
++	 * adds a non-deterministic number of branches.  On a single-vCPU
++	 * guest there are no concurrent CPU writers, so a plain store is safe.
++	 */
++	WRITE_ONCE(scd->clock, clock);
+ 
+ 	return clock;
+ }

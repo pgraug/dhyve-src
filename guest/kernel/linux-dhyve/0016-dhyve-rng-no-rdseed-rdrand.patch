@@ -1,0 +1,109 @@
+# Necessity: REQUIRED for determinism. Stubs RDSEED/RDRAND and add_interrupt_randomness().
+# Speed-up: No.
+Note:
+The random number generator normally tries hardware instructions called RDSEED
+and RDRAND. These are like hardware dice that can take a variable number of
+retries before they return a value. Each retry is an extra branch that differs
+between runs. This patch skips those instructions and always uses the virtual
+TSC (a deterministic clock inside the hypervisor). It also stubs out
+add_interrupt_randomness(), which uses wall-clock time to decide when to mix in
+entropy. Both changes make the RNG path identical across runs.
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Graugaard <git@graugaard.me>
+Date: Wed, 25 Feb 2026 00:00:00 +0000
+Subject: [PATCH] dhyve: stub non-deterministic RNG paths in random.c
+
+Two functions in drivers/char/random.c produce non-deterministic branch
+counts under dhyve's deterministic hypervisor:
+
+1. extract_entropy(): fills a seed block via a loop that tries RDSEED,
+   then RDRAND, then falls back to RDTSC.  RDSEED and RDRAND are
+   hardware instructions whose retry count varies between VM runs,
+   producing variable branch counts.  Fix: always use
+   random_get_entropy() (reads the virtual TSC, deterministic under
+   dhyve).
+
+2. add_interrupt_randomness(): uses jiffies (wall-clock time) to decide
+   when to schedule the entropy-mixing timer.  jiffies advances
+   non-deterministically so the `time_is_before_jiffies` check takes
+   different branches between runs, and the scheduled
+   mix_interrupt_randomness() callback calls mix_pool_bytes() +
+   credit_init_bits() which may trigger crng_reseed() → extract_entropy()
+   for a further ~243-branch divergence.  Fix: stub the function to a
+   no-op; the RNG still functions correctly via the extract_entropy path.
+
+Signed-off-by: Peter Graugaard <git@graugaard.me>
+---
+ drivers/char/random.c | 40 ++++++++-----------------------
+ 1 file changed, 10 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/char/random.c b/drivers/char/random.c
+index 23ee76bbb..XXXXXXX 100644
+--- a/drivers/char/random.c
++++ b/drivers/char/random.c
+@@ -677,21 +677,17 @@ static void extract_entropy(void *buf, size_t len)
+ 		unsigned long rdseed[32 / sizeof(long)];
+ 		size_t counter;
+ 	} block;
+-	size_t i, longs;
++	size_t i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(block.rdseed);) {
+-		longs = arch_get_random_seed_longs(&block.rdseed[i], ARRAY_SIZE(block.rdseed) - i);
+-		if (longs) {
+-			i += longs;
+-			continue;
+-		}
+-		longs = arch_get_random_longs(&block.rdseed[i], ARRAY_SIZE(block.rdseed) - i);
+-		if (longs) {
+-			i += longs;
+-			continue;
+-		}
+-		block.rdseed[i++] = random_get_entropy();
+-	}
++	/*
++	 * dhyve: Skip RDSEED/RDRAND instructions.  Both are non-deterministic
++	 * hardware instructions whose retry behaviour (number of attempts
++	 * before success or failure) varies between VM runs, producing a
++	 * variable branch count.  Always fall through to random_get_entropy()
++	 * (RDTSC), which is deterministic under dhyve's virtual TSC.
++	 */
++	for (i = 0; i < ARRAY_SIZE(block.rdseed); i++)
++		block.rdseed[i] = random_get_entropy();
+ 
+ 	spin_lock_irqsave(&input_pool.lock, flags);
+ 
+@@ -1111,27 +1107,13 @@ void add_hwgenerator_randomness(const void *buf, size_t len, size_t entropy, boo
+ 
+ void add_interrupt_randomness(int irq)
+ {
+-	enum { MIX_INFLIGHT = 1U << 31 };
+-	unsigned long entropy = random_get_entropy();
+-	struct fast_pool *fast_pool = this_cpu_ptr(&irq_randomness);
+-	struct pt_regs *regs = get_irq_regs();
+-	unsigned int new_count;
+-
+-	fast_mix(fast_pool->pool, entropy,
+-		 (regs ? instruction_pointer(regs) : _RET_IP_) ^ swab(irq));
+-	new_count = ++fast_pool->count;
+-
+-	if (new_count & MIX_INFLIGHT)
+-		return;
+-
+-	if (new_count < 1024 && !time_is_before_jiffies(fast_pool->last + HZ))
+-		return;
+-
+-	fast_pool->count |= MIX_INFLIGHT;
+-	if (!timer_pending(&fast_pool->mix)) {
+-		fast_pool->mix.expires = jiffies;
+-		add_timer_on(&fast_pool->mix, raw_smp_processor_id());
+-	}
++	/*
++	 * dhyve: Stubbed out.  This function uses jiffies (wall-clock time) to
++	 * decide when to schedule the entropy-mixing timer, and accumulates IRQ
++	 * timing deltas that vary between runs.  Both paths produce a
++	 * non-deterministic branch count.  The RNG still functions correctly
++	 * via extract_entropy() using the virtual TSC.
++	 */
+ }
+ EXPORT_SYMBOL_GPL(add_interrupt_randomness);

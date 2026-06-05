@@ -1,0 +1,29 @@
+# Necessity: REQUIRED for determinism. Removes RDTSC from add_device_randomness().
+# Speed-up: No.
+Note:
+When devices register with the kernel, add_device_randomness() normally mixes
+an RDTSC (hardware timestamp) reading into the random pool. Because RDTSC
+returns a different value between runs, it perturbs the random pool state and
+causes divergences later. This patch removes the RDTSC mixing while keeping the
+device data mixing, so identical devices still start from the same pool state.
+diff --git a/drivers/char/random.c b/drivers/char/random.c
+--- a/drivers/char/random.c
++++ b/drivers/char/random.c
+@@ -940,11 +940,15 @@ void __init random_init(void)
+  */
+ void add_device_randomness(const void *buf, size_t len)
+ {
+-	unsigned long entropy = random_get_entropy();
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&input_pool.lock, flags);
+-	_mix_pool_bytes(&entropy, sizeof(entropy));
++	/*
++	 * dhyve: Do not mix random_get_entropy() here. The RDTSC-backed value
++	 * differs between deterministic runs and perturbs input_pool state.
++	 * The caller-provided device data still serves the purpose of making
++	 * otherwise identical guests start from different pool contents.
++	 */
+ 	_mix_pool_bytes(buf, len);
+ 	spin_unlock_irqrestore(&input_pool.lock, flags);
+ }

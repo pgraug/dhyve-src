@@ -1,0 +1,121 @@
+#!/bin/sh
+#
+# dhyve initramfs /init
+#
+# Boot sequence:
+#   1. Mount pseudo-filesystems
+#   2. Discover pmem devices exposed via memmap=! regions
+#   3. Mount /dev/pmem0 (Alpine base XFS image) as lower layer
+#   4. If /dev/pmem1 present, mount it as the test-layer image
+#   5. Set up overlayfs: lower=/dev/pmem0 contents, upper=tmpfs (writable RAM)
+#   6. Bind-mount test-layer image at /newroot/test
+#   6. switch_root into /newroot, exec /sbin/init (busybox init)
+#
+# The busybox init reads /etc/inittab which runs /test/init.sh.
+#
+# NOTE: The pmem/xfs/overlay stack is expected to be present in the initramfs.
+#
+
+# Ensure we have a sane PATH for the initramfs environment
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+die() {
+    echo "dhyve-init: FATAL: $*"
+    exec sh
+}
+
+echo "dhyve-init: start"
+
+# Mount essential pseudo-filesystems
+mount -t proc proc /proc     || die "mount proc failed"
+mount -t sysfs sysfs /sys    || die "mount sysfs failed"
+mount -t devtmpfs dev /dev   || die "mount devtmpfs failed"
+
+# /dev/pts is needed for some programs; best-effort
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+echo "dhyve-init: pseudo-fs mounted"
+
+CMDLINE="$(cat /proc/cmdline 2>/dev/null)"
+
+# Load required kernel modules if they are modular.
+modprobe nd_pmem     2>&1 || echo "dhyve-init: nd_pmem modprobe failed (ok if built-in)"
+modprobe xfs         2>&1 || echo "dhyve-init: xfs modprobe failed (ok if built-in)"
+modprobe overlay     2>&1 || echo "dhyve-init: overlay modprobe failed (ok if built-in)"
+
+# Wait for /dev/pmem0 to appear.
+WAIT=0
+while [ ! -b /dev/pmem0 ] && [ "$WAIT" -lt 10000000 ]; do
+    WAIT=$((WAIT + 1))
+done
+
+if [ ! -b /dev/pmem0 ]; then
+    die "/dev/pmem0 not found after busy-wait"
+fi
+echo "dhyve-init: /dev/pmem0 found, mounting base image"
+
+# Mount Alpine base image (lower layer, read-only, DAX)
+mkdir -p /lower
+if ! mount -t xfs -o ro,dax=always /dev/pmem0 /lower; then
+    echo "dhyve-init: dax mount failed, retrying without dax"
+    mount -t xfs -o ro /dev/pmem0 /lower ||
+        die "mount xfs /dev/pmem0 on /lower failed"
+fi
+echo "dhyve-init: /dev/pmem0 mounted on /lower"
+
+# Set up tmpfs for overlay upper and work directories
+mkdir -p /overlay
+mount -t tmpfs -o mode=0755 tmpfs /overlay || die "mount tmpfs failed"
+mkdir -p /overlay/upper /overlay/work
+
+# Set up overlayfs: lower=base Alpine, upper=tmpfs (writable)
+mkdir -p /newroot
+mount -t overlay overlay \
+    -o lowerdir=/lower,upperdir=/overlay/upper,workdir=/overlay/work \
+    /newroot || die "mount overlay failed"
+echo "dhyve-init: overlay mounted on /newroot"
+
+# Wait briefly for /dev/pmem1 (test-layer image) to appear.
+VDB_WAIT=0
+while [ ! -b /dev/pmem1 ] && [ "$VDB_WAIT" -lt 1000000 ]; do
+    VDB_WAIT=$((VDB_WAIT + 1))
+done
+
+# Mount per-test image at /newroot/test if /dev/pmem1 is present
+if [ -b /dev/pmem1 ]; then
+    echo "dhyve-init: /dev/pmem1 found, mounting test layer"
+    mkdir -p /test-img
+    if ! mount -t xfs -o ro,dax=always /dev/pmem1 /test-img; then
+        echo "dhyve-init: dax test mount failed, retrying without dax"
+        mount -t xfs -o ro /dev/pmem1 /test-img ||
+            die "mount xfs /dev/pmem1 failed"
+    fi
+    mkdir -p /newroot/test
+    mount --bind /test-img /newroot/test || die "bind mount test failed"
+    echo "dhyve-init: test layer mounted at /newroot/test"
+fi
+
+# Move pseudo-filesystem mounts into /newroot so init can use them.
+# The Alpine squashfs should already have /proc, /sys, /dev but create
+# them in the overlay upper layer just in case.
+mkdir -p /newroot/proc /newroot/sys /newroot/dev
+mount --move /proc /newroot/proc || die "mount --move proc failed"
+mount --move /sys /newroot/sys   || die "mount --move sys failed"
+mount --move /dev /newroot/dev   || die "mount --move dev failed"
+
+echo "dhyve-init: switch_root into /newroot"
+
+case " $CMDLINE " in
+*" dhyve.debug_agent=1 "*)
+	echo "dhyve-init: debug agent requested"
+	if [ ! -c /newroot/dev/ttyS0 ]; then
+		die "debug agent requires /dev/ttyS0"
+	fi
+	exec </newroot/dev/ttyS0 >/newroot/dev/ttyS0 2>&1
+	exec switch_root /newroot /usr/local/bin/debug-agent
+	;;
+esac
+
+# Hand off to Alpine's busybox init
+exec switch_root /newroot /sbin/init
