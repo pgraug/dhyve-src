@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: docker.io/dhyve/postgres-pgbench:latest
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - logging_collector=on
+      - -c
+      - log_directory=log
+      - -c
+      - log_filename=postgresql.log
+      - -c
+      - log_min_duration_statement=0
+    networks: [appnet]
+    security_opt: ["seccomp=unconfined"]
+
+networks:
+  appnet:
+    external: true
+    name: dhyve-postgres
