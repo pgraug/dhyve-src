@@ -15,7 +15,7 @@ The monorepo is organized into three parts:
 - `guest/`: the Alpine Linux guest image build scripts, kernel patches, and test layers.
 - `dhv/`: the dhv CLI and `dhvd` daemon for building, testing, and inspecting deterministic test runs.
 
-More details on each part can be found in their respective README files.
+More details on each part can be found in their respective README files. The thesis pdf in the root directory may also be insightful for exploring the repository.
 
 ## Acknowledgements
 
