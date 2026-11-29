@@ -60,6 +60,7 @@ docker run --rm \
     --privileged \
     -e ALPINE_VERSION="${ALPINE_VERSION}" \
     -v "${SCRIPT_DIR}:/src:ro" \
+	-v /dev:/dev \
     -v "${PKG_DIR}:/packages:ro" \
     -v "${OUTPUT_DIR}:/out" \
     "${BUILDER_IMAGE}" \
