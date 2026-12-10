@@ -207,7 +207,7 @@ fi
 
 LOOPDEV=$(losetup -f)
 losetup -f /tmp/alpine-base.xfs.img
-mount "$LOOPDEV" /mnt/alpine-base
+mount -t xfs "$LOOPDEV" /mnt/alpine-base
 cp -a "$STAGING"/. /mnt/alpine-base/
 sync
 umount /mnt/alpine-base
