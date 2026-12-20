@@ -669,7 +669,7 @@ static int
 vmx_modinit(int ipinum)
 {
 	int error;
-	uint64_t basic, fixed0, fixed1, feature_control;
+	uint64_t basic, fixed0, fixed1, feature_control, perf_capabilities;
 	uint32_t tmp;
 
 	/* CPUID.1:ECX[bit 5] must be 1 for processor to support VMX */
@@ -687,6 +687,12 @@ vmx_modinit(int ipinum)
 	if ((feature_control & IA32_FEATURE_CONTROL_LOCK) == 1 &&
 	    (feature_control & IA32_FEATURE_CONTROL_VMX_EN) == 0) {
 		printf("vmx_modinit: VMX operation disabled by BIOS\n");
+		return (ENXIO);
+	}
+
+	perf_capabilities = rdmsr(MSR_IA32_PERF_CAP);
+	if (!(perf_capabilities & IA32_PERF_CAP_FREEZE_WHILE_SMM)) {
+		printf("vmx_modinit: processor does not support DEBUGCTL.FREEZE_WHILE_SMM, required for determinism\n");
 		return (ENXIO);
 	}
 
@@ -4164,6 +4170,8 @@ vmx_setcap(void *vcpui, int type, int val)
 			    vtophys(&vcpu->pmc_msr_area[0]));
 			vmcs_write(VMCS_ENTRY_MSR_LOAD_COUNT,
 			    PMC_MSR_COUNT);
+			vmcs_write(VMCS_GUEST_IA32_DEBUGCTL,
+				DEBUGCTL_FREEZE_WHILE_SMM);
 			VMCLEAR(vmcs);
 		} else {
 			vm_set_det_tsc(vcpu->vcpu, false);
