@@ -4170,6 +4170,8 @@ vmx_setcap(void *vcpui, int type, int val)
 			    vtophys(&vcpu->pmc_msr_area[0]));
 			vmcs_write(VMCS_ENTRY_MSR_LOAD_COUNT,
 			    PMC_MSR_COUNT);
+			vmcs_write(VMCS_GUEST_IA32_DEBUGCTL,
+				DEBUGCTL_FREEZE_WHILE_SMM);
 			VMCLEAR(vmcs);
 		} else {
 			vm_set_det_tsc(vcpu->vcpu, false);
